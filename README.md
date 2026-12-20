@@ -237,7 +237,8 @@ CONTRIBUTING.md            how to report bugs, test and contribute
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow, test
-commands and guidelines for adding another cooler model.
+commands and guidelines for adding another cooler model. AI coding agents can
+start with [AGENTS.md](AGENTS.md).
 
 ## Uninstall
 

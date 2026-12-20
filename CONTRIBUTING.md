@@ -5,7 +5,8 @@ fixes, documentation improvements and support for other Ocypus coolers are
 all welcome.
 
 This is a small, unaffiliated community project. Please keep changes focused
-and describe how you tested them.
+and describe how you tested them. AI coding agents should also read
+[AGENTS.md](AGENTS.md) for project-specific rules and checks.
 
 ## Reporting a bug
 
