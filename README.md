@@ -25,6 +25,19 @@ daemon.
 - **No root**: the helper runs as your user and only needs write access to the
   cooler's `/dev/hidrawN` node, granted by one udev rule.
 
+## Supported hardware
+
+- **Tested:** Ocypus iota A40 only, the cooler with USB ID `1A2C:434D` and
+  display interface usage page `0xFF01`.
+- **Other Ocypus models** that the vendor Electron app lists (Iota A62, Iota
+  L24, Iota L36 BK, Iota C70 ARGB, Iota C50 Cruve ARGB Digital, Delta C40
+  Digital, Delta L36 Elite ARGB Digital) are not supported yet. They may use
+  a different USB ID, a different display protocol, or both. The vendor app
+  contains several frame formats, so do not assume they work with this
+  helper. Packet captures or pull requests from owners of those coolers are
+  welcome.
+- This is a community project, not affiliated with or endorsed by Ocypus.
+
 ## Requirements
 
 - Omarchy with the Quickshell shell (the `qs.Ui` widget kit).
@@ -239,6 +252,9 @@ sudo rm /etc/udev/rules.d/70-ocypus-iota-a40.rules              # if unused
 
 ## Limitations
 
+- Only the Ocypus iota A40 is supported and tested (see
+  [Supported hardware](#supported-hardware)); other Ocypus models are
+  unverified.
 - Only the temperature report of the vendor app is implemented; RGB lighting,
   fan curves and LCD images/orientation are not.
 - One cooler per machine. The helper does not read back anything from the
