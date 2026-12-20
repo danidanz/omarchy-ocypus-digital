@@ -1,4 +1,6 @@
 # Ocypus iota A40 display controller (presents as SEMICO USB Gaming Keyboard 1A2C:434D).
-# Grants the logged-in seat user access to its hidraw node; read/write on the
-# interface with usage page 0xFF01 needs no root.
+# Grants the logged-in seat user access to its hidraw node and its USB device
+# node, so the helper can write frames and reset a stalled control endpoint
+# without root.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1a2c", ATTRS{idProduct}=="434d", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1a2c", ATTR{idProduct}=="434d", MODE="0660", TAG+="uaccess"

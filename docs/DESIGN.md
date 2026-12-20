@@ -9,7 +9,7 @@
   operable from the keyboard.
 - Keep the proven behaviour of the vendor app and the Electron port: the same
   display target selection (CPU or GPU), the same °C/°F conversion, and the
-  same 6-byte YCC display report at a 1 Hz cadence.
+  same YCC display frame at a 1 Hz cadence.
 - No root daemon, no Electron runtime, no Python/Node needed at runtime. One
   small statically linked Rust helper started on demand by the widget.
 
@@ -51,7 +51,7 @@ widget load ──► Process: ocypusd (if not running)
 ocypusd loop (1 Hz)
      ├─ Collector: /proc + /sys (+ nvidia-smi fallback) ──► Snapshot
      ├─ pick target sensor (CPU or GPU) ──► display_temp_c
-     ├─ A40::tick(display_temp_c, unit) ──► 6-byte frame to /dev/hidrawN
+     ├─ A40::tick(display_temp_c, unit) ──► 64-byte report to /dev/hidrawN
      └─ update shared state, broadcast to all clients
 ```
 
@@ -79,17 +79,20 @@ The A40 enumerates as a composite HID device with SEMICO keyboard IDs
 display; the helper ignores every other interface of the same device so
 keyboard/consumer reports are never touched.
 
-Every second the display expects a 6-byte report (the vendor's YCC picture
-write with three BCD-like digit bytes):
+Every second the display expects a report (the vendor's YCC picture write with
+three BCD-like digit bytes). The logical frame is 6 bytes:
 
 ```
-byte 0   0x07
+byte 0   0x07  (report ID)
 byte 1   0xFF
 byte 2   0xFF
 byte 3   hundreds digit of displayed value
 byte 4   tens digit
 byte 5   ones digit
 ```
+
+The report descriptor declares report ID 7 with a 63-byte payload, so the
+helper zero-pads the frame to 64 bytes and sends that full report each tick.
 
 Displayed value:
 
@@ -107,11 +110,14 @@ Golden vectors (unit-tested):
 | 100.0 °C | celsius | `07ffff010000` |
 
 The device node is opened write-only (`O_WRONLY`) at its `/dev/hidrawN` path
-and frames are written directly, which is what was verified on real hardware
-in the Electron port. If the node cannot be opened (`EACCES`), the helper
-reports a human-readable hint pointing at the udev rule; the widget shows it
-in the popup. If a write fails, the handle is dropped and discovery retries
-every 2 s.
+and full reports are written directly, based on the frames verified on real
+hardware in the Electron port. If the node cannot be opened (`EACCES`), the
+helper reports a human-readable hint pointing at the udev rule; the widget
+shows it in the popup. If a write fails, the handle is dropped and discovery
+retries every 2 s. On `EPIPE` (a stalled control endpoint), the helper also
+issues `USBDEVFS_RESET` on the cooler's USB device node, at most once per 15
+seconds, and reconnects after re-enumeration. The udev rule grants `uaccess` on
+that USB device node as well as the hidraw node so the reset needs no root.
 
 ### IPC protocol (`backend/src/main.rs`)
 

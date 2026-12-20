@@ -3,25 +3,32 @@
 //! The A40's display controller presents itself as a composite USB HID device
 //! with the SEMICO keyboard IDs 1A2C:434D. The interface the vendor app talks
 //! to has usage page 0xFF01 (65281). Every second the display expects one
-//! 6-byte YCC temperature report:
+//! YCC temperature frame:
 //!
 //!   07 FF FF  <hundreds> <tens> <ones>
 //!
 //! where the last three bytes are the decimal digits of the integer
 //! temperature (Celsius or Fahrenheit). That matches the vendor's
 //! `splitTempBCD()` output and the captured frames 07ffff000301 (31 C) and
-//! 07ffff000807 (87 F).
+//! 07ffff000807 (87 F). The report descriptor declares report ID 7 with a
+//! 63-byte payload, so the frame is padded with zeros to the full 64-byte
+//! report instead of sending a short control transfer.
 
 use hidapi::HidApi;
 use serde::Serialize;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const VENDOR_ID: u16 = 0x1A2C;
 pub const PRODUCT_ID: u16 = 0x434D;
 pub const USAGE_PAGE: u16 = 0xFF01;
+pub const REPORT_LEN: usize = 64;
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+const RESET_COOLDOWN: Duration = Duration::from_secs(15);
+const USBDEVFS_RESET: libc::c_ulong = 0x5514;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct CoolerInfo {
@@ -71,8 +78,60 @@ pub fn encode_frame(temp_c: f64, unit: &str) -> [u8; 6] {
     [0x07, 0xff, 0xff, digits[0], digits[1], digits[2]]
 }
 
+/// Pad the frame to the 64-byte HID report (report ID + 63-byte payload)
+/// declared by the cooler's report descriptor.
+pub fn encode_report(temp_c: f64, unit: &str) -> [u8; REPORT_LEN] {
+    let mut report = [0u8; REPORT_LEN];
+    report[..6].copy_from_slice(&encode_frame(temp_c, unit));
+    report
+}
+
 pub fn frame_hex(frame: &[u8; 6]) -> String {
     frame.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn usb_device_node(bus: u16, dev: u16) -> PathBuf {
+    PathBuf::from(format!("/dev/bus/usb/{:03}/{:03}", bus, dev))
+}
+
+/// Find the usbfs node for the USB device behind a hidraw node using sysfs.
+fn usb_node_for_hidraw(hidraw_path: &str) -> Result<PathBuf, String> {
+    let name = Path::new(hidraw_path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| format!("invalid hidraw path {}", hidraw_path))?;
+    let mut dir = fs::canonicalize(format!("/sys/class/hidraw/{}/device", name))
+        .map_err(|err| format!("sysfs lookup for {}: {}", hidraw_path, err))?;
+    for _ in 0..8 {
+        let bus = fs::read_to_string(dir.join("busnum")).ok();
+        let dev = fs::read_to_string(dir.join("devnum")).ok();
+        if let (Some(bus), Some(dev)) = (bus, dev) {
+            if let (Ok(bus), Ok(dev)) = (bus.trim().parse::<u16>(), dev.trim().parse::<u16>()) {
+                return Ok(usb_device_node(bus, dev));
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    Err(format!("USB device not found for {}", hidraw_path))
+}
+
+/// Ask the kernel to reset the cooler's USB device. This clears a stalled
+/// control endpoint and re-enumerates the device without needing a reboot or
+/// root; write access to /dev/bus/usb/BBB/DDD comes from the udev rule.
+fn reset_usb_device(hidraw_path: &str) -> Result<(), String> {
+    let node = usb_node_for_hidraw(hidraw_path)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(&node)
+        .map_err(|err| format!("open {}: {}", node.display(), err))?;
+    let ret = unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_RESET, 0) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(format!("reset {}: {}", node.display(), std::io::Error::last_os_error()))
+    }
 }
 
 struct DeviceHandle {
@@ -83,6 +142,7 @@ struct DeviceHandle {
 pub struct A40 {
     handle: Option<DeviceHandle>,
     last_attempt: Option<Instant>,
+    last_reset: Option<Instant>,
     info: CoolerInfo,
 }
 
@@ -91,8 +151,15 @@ impl A40 {
         A40 {
             handle: None,
             last_attempt: None,
+            last_reset: None,
             info: CoolerInfo::default(),
         }
+    }
+
+    fn reset_due(&self) -> bool {
+        self.last_reset
+            .map(|at| at.elapsed() >= RESET_COOLDOWN)
+            .unwrap_or(true)
     }
 
     fn mark_disconnected(&mut self, error: Option<String>) {
@@ -183,7 +250,8 @@ impl A40 {
         };
         let temp = temp_c.unwrap_or(0.0).max(0.0);
         let frame = encode_frame(temp, unit);
-        match handle.file.write_all(&frame) {
+        let report = encode_report(temp, unit);
+        match handle.file.write_all(&report) {
             Ok(()) => {
                 let _ = handle.file.flush();
                 self.info.writes += 1;
@@ -194,7 +262,26 @@ impl A40 {
             }
             Err(err) => {
                 let path = handle.path.clone();
-                self.mark_disconnected(Some(format!("write to {} failed: {}", path, err)));
+                let mut message = format!("write to {} failed: {}", path, err);
+                self.handle = None;
+                if err.raw_os_error() == Some(libc::EPIPE) && self.reset_due() {
+                    self.last_reset = Some(Instant::now());
+                    match reset_usb_device(&path) {
+                        Ok(()) => {
+                            eprintln!("[ocypusd] {} stalled; reset USB device", path);
+                            self.last_attempt = None;
+                            message.push_str(" (USB reset attempted)");
+                        }
+                        Err(reset_err) => {
+                            eprintln!("[ocypusd] USB reset failed: {}", reset_err);
+                            message.push_str(&format!(
+                                "; USB reset failed: {} (update the udev rule and reload it)",
+                                reset_err
+                            ));
+                        }
+                    }
+                }
+                self.mark_disconnected(Some(message));
             }
         }
     }
@@ -245,5 +332,20 @@ mod tests {
         assert_eq!(split_temp_bcd(7), [0, 0, 7]);
         assert_eq!(split_temp_bcd(42), [0, 4, 2]);
         assert_eq!(split_temp_bcd(999), [9, 9, 9]);
+    }
+
+    #[test]
+    fn report_is_full_descriptor_length() {
+        let report = encode_report(31.0, "celsius");
+        assert_eq!(report.len(), 64);
+        assert_eq!(&report[..6], &[0x07, 0xff, 0xff, 0x00, 0x03, 0x01]);
+        assert!(report[6..].iter().all(|byte| *byte == 0));
+        assert_eq!(frame_hex(&encode_frame(31.0, "celsius")), "07ffff000301");
+    }
+
+    #[test]
+    fn usb_paths() {
+        assert_eq!(usb_device_node(6, 4), PathBuf::from("/dev/bus/usb/006/004"));
+        assert!(usb_node_for_hidraw("/dev/hidraw-does-not-exist").is_err());
     }
 }

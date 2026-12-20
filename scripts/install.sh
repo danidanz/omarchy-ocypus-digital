@@ -88,5 +88,5 @@ if [ -f "$RULE_DST" ]; then
 else
   echo "For the cooler display, install the udev rule once (asks for sudo):"
   echo "  sudo install -m 644 \"$RULE_SRC\" \"$RULE_DST\""
-  echo "  sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=hidraw"
+  echo "  sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb"
 fi

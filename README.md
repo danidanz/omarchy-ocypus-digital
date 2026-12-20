@@ -17,13 +17,15 @@ daemon.
 - **Keyboard**: CPU, GPU, °C and °F are reachable without the mouse (direct
   number keys or arrow/Tab focus plus Enter/Space), and the popup can be
   opened by a hotkey via `omarchy-shell shell toggle danidanz.ocypus-digital`.
-- **Cooler**: sends the same 6-byte YCC frame the vendor app sends, once per
-  second, to the A40's display interface (`1A2C:434D`, usage page `0xFF01`).
+- **Cooler**: sends the vendor's YCC temperature frame padded to the full
+  64-byte HID report once per second to the A40's display interface
+  (`1A2C:434D`, usage page `0xFF01`), and resets the cooler's USB interface
+  automatically if the kernel reports a stalled control endpoint.
 - **Sensors**: CPU (`k10temp`/`zenpower`/`coretemp`), GPU (`amdgpu`,
   `nouveau`, NVIDIA via `nvidia-smi`), memory and NVMe temperatures, all read
   from `/proc` and `/sys`.
-- **No root**: the helper runs as your user and only needs write access to the
-  cooler's `/dev/hidrawN` node, granted by one udev rule.
+- **No root**: the helper runs as your user and only needs access to the
+  cooler's `/dev/hidrawN` node and USB device node, granted by one udev rule.
 
 ## Supported hardware
 
@@ -73,19 +75,20 @@ restarts.
 
 ### udev rule for the cooler
 
-`/dev/hidraw*` is root-owned by default. Install the shipped rule once so your
-user can write to the A40:
+`/dev/hidraw*` and `/dev/bus/usb/*/*` are root-owned by default. Install the
+shipped rule once so your user can write to the A40 and let the helper reset a
+stalled USB interface:
 
 ```bash
 sudo install -m 644 scripts/udev/70-ocypus-iota-a40.rules /etc/udev/rules.d/
 sudo udevadm control --reload
-sudo udevadm trigger --subsystem-match=hidraw
+sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb
 ```
 
-The rule matches `idVendor=1a2c`, `idProduct=434d` and tags the node with
-`uaccess`, which grants the active seat user read/write access. Replug the
-cooler (or re-run the trigger) after installing the rule. If the widget says
-"permission denied opening /dev/hidrawN", the rule is not active yet.
+The rule matches `idVendor=1a2c`, `idProduct=434d` and tags both device nodes
+with `uaccess`, which grants the active seat user read/write access. Replug
+the cooler (or re-run the trigger) after installing the rule. If the widget
+says "permission denied opening /dev/hidrawN", the rule is not active yet.
 
 ## Use
 
@@ -187,6 +190,9 @@ Unit and target are persisted by the helper in
   disconnects.
 - No cooler attached is a normal state: the helper retries every two seconds,
   reports `connected: false`, and the widget keeps showing system data.
+- If writing to the cooler fails with `Broken pipe`, the helper asks the kernel
+  to reset the cooler's USB device (once per 15 seconds) and reconnects
+  automatically, without needing a reboot or root.
 
 More detail, including the frame format and IPC schema, is in
 [docs/DESIGN.md](docs/DESIGN.md).
@@ -195,13 +201,16 @@ More detail, including the frame format and IPC schema, is in
 
 The A40 presents a composite USB HID device with keyboard IDs `1A2C:434D`; the
 display interface has usage page `0xFF01` (65281). The helper only ever opens
-that interface, write-only, and sends one 6-byte report per second:
+that interface, write-only, and sends one report per second. The report ID is
+`07`, the payload starts with `FF FF <hundreds> <tens> <ones>`, and the rest
+is zero-padded to the 63-byte payload the report descriptor declares (64 bytes
+including the report ID).
 
 ```
-07 FF FF <hundreds> <tens> <ones>
+07 FF FF <hundreds> <tens> <ones> 00 ... 00
 ```
 
-The last three bytes are the decimal digits of the integer temperature. Known
+The last three digit bytes are the decimal digits of the integer temperature. Known
 good frames: `07ffff000301` (31 °C), `07ffff000807` (87 °F), `07ffff000000`
 (0 °C). With no sensor reading the helper sends zero, like the vendor app.
 

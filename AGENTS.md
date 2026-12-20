@@ -8,7 +8,8 @@ Guidance for AI coding agents working in this repository. Read `README.md`,
 - This is an Omarchy shell plugin, id `danidanz.ocypus-digital`, made of a QML
   bar widget (`BarWidget.qml`) and a Rust helper (`backend/`, binary `ocypusd`).
 - Only the Ocypus iota A40 is supported: USB ID `1A2C:434D`, display interface
-  usage page `0xFF01`, 6-byte frame `07 FF FF <hundreds> <tens> <ones>`.
+  usage page `0xFF01`, logical frame `07 FF FF <hundreds> <tens> <ones>` padded
+  to the 64-byte HID report (report ID 7 + 63-byte payload).
 - Do not add other device IDs or frame formats without real hardware captures
   and test vectors.
 - The plugin is public and MIT licensed. Do not include vendor binaries,
@@ -18,7 +19,10 @@ Guidance for AI coding agents working in this repository. Read `README.md`,
 ## Hard rules
 
 - Never require root in `ocypusd` and never open hidraw interfaces other than
-  the cooler's display interface (usage page `0xFF01`).
+  the cooler's display interface (usage page `0xFF01`). Never reset or write
+  any USB device other than the A40 (`1A2C:434D`).
+- The udev rule grants `uaccess` to both the hidraw node and the A40's usbfs
+  device node; the usbfs node is only for `USBDEVFS_RESET` when a write stalls.
 - Never launch a second Quickshell process from the plugin.
 - Keep the plugin ID unless you also update every command, path and doc that
   references it; marketplace IDs are permanent.
