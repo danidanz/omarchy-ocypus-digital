@@ -1,0 +1,207 @@
+# Ocypus Digital for Omarchy
+
+An Omarchy bar widget that puts the Ocypus iota A40 CPU cooler's round LCD and
+your machine's live temperatures in the top bar. It is the Omarchy-native
+sibling of the Electron *Ocypus Digital 2.0.6* port: a thin QML widget backed
+by a small Rust helper, `ocypusd`, with no Electron, no Chromium and no root
+daemon.
+
+![Ocypus Digital popup on the Omarchy bar](docs/screenshot.png)
+
+- **Bar**: thermometer glyph plus the temperature currently being sent to the
+  cooler (`65°C`). Dimmed when no cooler is attached, so the reading still
+  works on machines without an A40.
+- **Popup**: large reading for the selected target (CPU or GPU), both
+  temperatures, CPU/GPU and °C/°F switches, CPU load, GPU load, memory, disk
+  temperature, cooler connection state and helper errors.
+- **Cooler**: sends the same 6-byte YCC frame the vendor app sends, once per
+  second, to the A40's display interface (`1A2C:434D`, usage page `0xFF01`).
+- **Sensors**: CPU (`k10temp`/`zenpower`/`coretemp`), GPU (`amdgpu`,
+  `nouveau`, NVIDIA via `nvidia-smi`), memory and NVMe temperatures, all read
+  from `/proc` and `/sys`.
+- **No root**: the helper runs as your user and only needs write access to the
+  cooler's `/dev/hidrawN` node, granted by one udev rule.
+
+## Requirements
+
+- Omarchy with the Quickshell shell (the `qs.Ui` widget kit).
+- A Rust toolchain (`cargo`) for building `ocypusd`. The installed plugin is a
+  self-contained binary; Rust is not needed at runtime.
+- An Ocypus iota A40 for the LCD part. Without one, everything except the
+  cooler output still works.
+
+## Install
+
+From the root of this repository:
+
+```bash
+./scripts/install.sh
+```
+
+`install.sh` builds `ocypusd` in release mode, copies the plugin files and
+binary to `~/.config/omarchy/plugins/danidanz.ocypus-digital/`, validates the
+manifest with `omarchy plugin validate`, and stops any helper from an older
+install so the reloaded widget starts the new binary. It never uses `sudo`.
+
+Put the widget on the right side of the bar:
+
+```bash
+omarchy bar put danidanz.ocypus-digital --section right
+```
+
+The shell picks up third-party plugins automatically; no logout is needed.
+
+### udev rule for the cooler
+
+`/dev/hidraw*` is root-owned by default. Install the shipped rule once so your
+user can write to the A40:
+
+```bash
+sudo install -m 644 scripts/udev/70-ocypus-iota-a40.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=hidraw
+```
+
+The rule matches `idVendor=1a2c`, `idProduct=434d` and tags the node with
+`uaccess`, which grants the active seat user read/write access. Replug the
+cooler (or re-run the trigger) after installing the rule. If the widget says
+"permission denied opening /dev/hidrawN", the rule is not active yet.
+
+## Use
+
+- **Click** the bar widget to open or close the popup.
+- **Right-click** toggles °C/°F. **Middle-click** toggles CPU/GPU.
+- The **CPU / GPU** and **°C / °F** buttons in the popup do the same.
+- The widget mirrors the number that is sent to the LCD: temperatures are
+  converted with `(9/5)C + 32` for Fahrenheit and floored, clamped to
+  `0..999`, exactly like the vendor app.
+
+Settings live in the Omarchy bar settings UI (or `omarchy bar set`):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `showLabel` | `true` | Show the temperature text next to the glyph. |
+| `hideWhenDisconnected` | `false` | Hide the widget on the bar when no cooler is attached. |
+| `daemonPath` | `""` | Custom path to `ocypusd`; empty uses `bin/ocypusd` in the plugin folder. |
+
+Unit and target are persisted by the helper in
+`$XDG_CONFIG_HOME/ocypus-digital-plugin/config.json` (normally
+`~/.config/ocypus-digital-plugin/config.json`):
+
+```json
+{
+  "unit": "celsius",
+  "target": "cpu",
+  "cpu_sensor": null,
+  "gpu_sensor": null
+}
+```
+
+## How it works
+
+```
+┌──────────────────────── Omarchy shell (Quickshell) ────────────────────────┐
+│ BarWidget.qml  ──  BarIconButton ("󰔏 65°C")  +  PopupCard (readings/switches)│
+│      │  Process: spawns if missing          ▲ 1 Hz NDJSON state            │
+│      └──────────────────────────────┐       │                              │
+└─────────────────────────────────────┼───────┼──────────────────────────────┘
+                                      ▼       │
+             $XDG_RUNTIME_DIR/ocypus-digital-plugin/daemon.sock
+                                      │       │
+                              ┌───────┴───────┴───────┐
+                              │        ocypusd        │
+                              │  /proc + /sys sampler │──► /dev/hidraw2 (A40 LCD)
+                              │  config.json store    │     07 FF FF d d d @ 1 Hz
+                              └───────────────────────┘
+```
+
+- `ocypusd` samples sensors once per second, sends the display frame, and
+  broadcasts a `{"type":"state",...}` line to every connected socket client.
+  It also accepts small JSON commands (`get`, `ping`, `set_unit`,
+  `set_target`, `set_sensor`, `toggle_unit`, `toggle_target`).
+- The widget starts the helper on load, watches the connection health every
+  500 ms, rebuilds the socket when the stream stalls, and re-spawns the helper
+  if it exits.
+- The helper is single-instance (a second launch pings the existing socket and
+  exits) and exits on its own about two minutes after the last client
+  disconnects.
+- No cooler attached is a normal state: the helper retries every two seconds,
+  reports `connected: false`, and the widget keeps showing system data.
+
+More detail, including the frame format and IPC schema, is in
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Cooler protocol
+
+The A40 presents a composite USB HID device with keyboard IDs `1A2C:434D`; the
+display interface has usage page `0xFF01` (65281). The helper only ever opens
+that interface, write-only, and sends one 6-byte report per second:
+
+```
+07 FF FF <hundreds> <tens> <ones>
+```
+
+The last three bytes are the decimal digits of the integer temperature. Known
+good frames: `07ffff000301` (31 °C), `07ffff000807` (87 °F), `07ffff000000`
+(0 °C). With no sensor reading the helper sends zero, like the vendor app.
+
+## Development
+
+```bash
+cargo build --release --manifest-path backend/Cargo.toml
+cargo test --release --manifest-path backend/Cargo.toml   # frame + parser unit tests
+python3 tests/test_ipc.py                                 # daemon socket integration test
+omarchy plugin validate ~/.config/omarchy/plugins/danidanz.ocypus-digital
+omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --out /tmp/ocypus.png
+```
+
+`tests/test_ipc.py` runs the release binary with throwaway `XDG_CONFIG_HOME`
+and `XDG_RUNTIME_DIR` directories and never touches real settings.
+
+Repository layout:
+
+```
+manifest.json              Omarchy plugin manifest (id danidanz.ocypus-digital)
+BarWidget.qml              bar button + PopupCard, thin socket client
+i18n/en.json               translatable strings
+backend/                   Rust crate `ocypusd`
+  src/main.rs              daemon loop, socket server, commands, signal handling
+  src/sensors.rs           /proc + /sys + nvidia-smi sensor collection
+  src/hid.rs               A40 discovery, frame encoding, reconnect
+  src/config.rs            config.json load/save and XDG paths
+scripts/install.sh         build + install into ~/.config/omarchy/plugins
+scripts/udev/              udev rule for the cooler's hidraw node
+tests/test_ipc.py          end-to-end socket protocol test
+docs/DESIGN.md             protocol, IPC schema, design decisions
+```
+
+## Uninstall
+
+```bash
+./scripts/install.sh --uninstall
+```
+
+That stops the helper, deletes the plugin folder and removes the widget from
+the bar layout in `~/.config/omarchy/shell.json` (only that entry; the shell
+reloads automatically). Optional leftovers:
+
+```bash
+rm -rf ~/.config/ocypus-digital-plugin                          # saved settings
+sudo rm /etc/udev/rules.d/70-ocypus-iota-a40.rules              # if unused
+```
+
+## Limitations
+
+- Only the temperature report of the vendor app is implemented; RGB lighting,
+  fan curves and LCD images/orientation are not.
+- One cooler per machine. The helper does not read back anything from the
+  LCD; the protocol used here is write-only, as in the vendor app.
+- `GPU load` shows `--` when the driver exposes no `gpu_busy_percent` and
+  `nvidia-smi` is unavailable (for example some AMD APUs).
+- Hot-plugging a cooler mid-run is handled by the reconnect loop but has only
+  been exercised at the code level; the real-hardware run covered a cooler
+  that was present before start.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

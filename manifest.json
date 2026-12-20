@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "danidanz.ocypus-digital",
+  "name": "Ocypus Digital",
+  "version": "0.1.0",
+  "author": "dani",
+  "license": "MIT",
+  "description": "CPU and GPU temperatures in the Omarchy bar, with control of the Ocypus iota A40 round LCD.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Ocypus Digital",
+    "description": "Shows the displayed temperature in the bar; click for CPU/GPU readings, target and unit switches, and cooler connection status.",
+    "category": "System",
+    "aliases": ["ocypus", "iota", "a40", "cooler", "temperature", "cpu temp"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLabel": true,
+      "hideWhenDisconnected": false,
+      "daemonPath": ""
+    },
+    "schema": [
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show temperature next to the icon",
+        "defaultValue": true
+      },
+      {
+        "key": "hideWhenDisconnected",
+        "type": "boolean",
+        "label": "Hide the widget when no cooler is attached",
+        "description": "When off, the widget stays on the bar and shows system temperatures even without an Ocypus cooler.",
+        "defaultValue": false
+      },
+      {
+        "key": "daemonPath",
+        "type": "string",
+        "label": "ocypusd binary",
+        "description": "Absolute path, or a bare name on PATH. Empty uses bin/ocypusd inside the plugin folder.",
+        "defaultValue": ""
+      }
+    ]
+  }
+}

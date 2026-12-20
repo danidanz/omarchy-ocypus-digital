@@ -1,0 +1,6 @@
+backend/target/
+bin/
+reports/
+*.log
+*.png
+!docs/*.png

@@ -1,0 +1,15 @@
+[package]
+name = "ocypusd"
+version = "0.1.0"
+edition = "2021"
+description = "Sensor and HID daemon for the Ocypus Digital Omarchy bar plugin"
+license = "MIT"
+
+[[bin]]
+name = "ocypusd"
+path = "src/main.rs"
+
+[dependencies]
+hidapi = { version = "2", default-features = false, features = ["linux-native"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

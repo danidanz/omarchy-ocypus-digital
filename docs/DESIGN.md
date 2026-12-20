@@ -1,0 +1,225 @@
+# Design
+
+## Goals
+
+- Bring the Ocypus iota A40's round LCD temperature display and system
+  readings into the Omarchy bar as a native plugin, in the same visual
+  language as the built-in widgets (`qs.Ui` kit, `PopupCard`, `ButtonGroup`,
+  theme tokens, translations).
+- Keep the proven behaviour of the vendor app and the Electron port: the same
+  display target selection (CPU or GPU), the same °C/°F conversion, and the
+  same 6-byte YCC display report at a 1 Hz cadence.
+- No root daemon, no Electron runtime, no Python/Node needed at runtime. One
+  small statically linked Rust helper started on demand by the widget.
+
+Non-goals: RGB control, fan curves, LCD images/orientation, reading state back
+from the cooler (the protocol used is write-only), and multiple coolers.
+
+## Components
+
+| Piece | Language | Role |
+| --- | --- | --- |
+| `manifest.json` | JSON | Omarchy plugin manifest, id `danidanz.ocypus-digital`, one `bar-widget` kind. |
+| `BarWidget.qml` | QML | Thin client: `BarIconButton` + `PopupCard`. Spawns the helper, keeps a socket open, renders state, forwards commands. |
+| `backend/` (`ocypusd`) | Rust | Sensor sampler, A40 HID sender, config store, Unix-socket server. |
+| `scripts/install.sh` | bash | Release build + copy into `~/.config/omarchy/plugins/<id>`, validation, upgrade/uninstall handling. |
+| `scripts/udev/70-ocypus-iota-a40.rules` | udev | `uaccess` on the A40's hidraw nodes. |
+
+Why a separate helper instead of pure QML? Quickshell/QML has no hidraw
+access, and spawning `cat`/`sh` per frame would be fragile. A single Rust
+process keeps the 1 s sampling loop, the device handle, config persistence
+and the widget link in one place. Because it talks over a socket, a helper
+crash or upgrade never takes the bar down: the widget rebuilds the connection
+and respawns the helper.
+
+Why Rust? Memory-safe parsing of `/sys` and JSON, no runtime deps, a single
+~1.1 MB binary, and the frame encoder can be unit-tested against the vendor's
+captured frames.
+
+## Data flow
+
+```
+widget load ──► Process: ocypusd (if not running)
+     │
+     ├── Socket connect  $XDG_RUNTIME_DIR/ocypus-digital-plugin/daemon.sock
+     │        ▲ on connect: daemon writes current state immediately
+     │        ▲ then once per second: {"type":"state",...}\n  (and on every change)
+     │        │
+     │        └─ commands: {"cmd":"set_unit","value":"fahrenheit"}\n ...
+     │
+ocypusd loop (1 Hz)
+     ├─ Collector: /proc + /sys (+ nvidia-smi fallback) ──► Snapshot
+     ├─ pick target sensor (CPU or GPU) ──► display_temp_c
+     ├─ A40::tick(display_temp_c, unit) ──► 6-byte frame to /dev/hidrawN
+     └─ update shared state, broadcast to all clients
+```
+
+### Sensor collection (`backend/src/sensors.rs`)
+
+| Data | Source |
+| --- | --- |
+| CPU temperature | hwmon chips matching `k10temp`, `zenpower`, `coretemp`, `cpu_thermal`, `soc_thermal`, `cpu`. Ranked `Tctl`/`Tdie`/`Package` first, then cores. |
+| CPU load | delta of idle and total jiffies from the aggregate `cpu` line in `/proc/stat` between 1 s ticks. |
+| CPU frequency | `cpufreq/scaling_cur_freq`, falling back to `/proc/cpuinfo`. |
+| GPU model | first DRM `cardN` (PCI id via `lspci`, or `uevent`). |
+| GPU temperature | hwmon `amdgpu`/`nouveau`/`radeon`, ranked `edge` first; if none and the card is NVIDIA (vendor `0x10de`), `nvidia-smi --query-gpu=name,temperature.gpu,utilization.gpu,clocks.gr`. |
+| GPU load/frequency | `gpu_busy_percent` and `pp_dpm_sclk`, or `nvidia-smi` utilization/clock. Missing values stay `null` and render as `--`. |
+| Memory | `MemTotal` and `MemAvailable` from `/proc/meminfo`. |
+| Disks | block devices from `/sys/block` with `nvme` (or `drivetemp`/`sata`) hwmon temperatures; NVMe controllers matched by device symlink. |
+
+The NVIDIA fallback is disabled for the rest of the process lifetime after
+the first `nvidia-smi` failure, so a missing tool costs one spawn, not one
+per second.
+
+### Cooler protocol (`backend/src/hid.rs`)
+
+The A40 enumerates as a composite HID device with SEMICO keyboard IDs
+`1A2C:434D`. Only the interface with usage page `0xFF01` (65281) is the
+display; the helper ignores every other interface of the same device so
+keyboard/consumer reports are never touched.
+
+Every second the display expects a 6-byte report (the vendor's YCC picture
+write with three BCD-like digit bytes):
+
+```
+byte 0   0x07
+byte 1   0xFF
+byte 2   0xFF
+byte 3   hundreds digit of displayed value
+byte 4   tens digit
+byte 5   ones digit
+```
+
+Displayed value:
+
+- Celsius: `floor(temp_c)`
+- Fahrenheit: `floor((9/5) * temp_c + 32)`
+- Clamped to `0..999`. No reading sends `0`.
+
+Golden vectors (unit-tested):
+
+| Temp | Unit | Frame |
+| --- | --- | --- |
+| 31.0 °C | celsius | `07ffff000301` |
+| 31.0 °C | fahrenheit | `07ffff000807` |
+| 0.0 °C | celsius | `07ffff000000` |
+| 100.0 °C | celsius | `07ffff010000` |
+
+The device node is opened write-only (`O_WRONLY`) at its `/dev/hidrawN` path
+and frames are written directly, which is what was verified on real hardware
+in the Electron port. If the node cannot be opened (`EACCES`), the helper
+reports a human-readable hint pointing at the udev rule; the widget shows it
+in the popup. If a write fails, the handle is dropped and discovery retries
+every 2 s.
+
+### IPC protocol (`backend/src/main.rs`)
+
+Socket: `$XDG_RUNTIME_DIR/ocypus-digital-plugin/daemon.sock`; if
+`XDG_RUNTIME_DIR` is unset, `$XDG_CONFIG_HOME/ocypus-digital-plugin/daemon.sock`.
+Transport: newline-delimited JSON, server pushes, client sends commands.
+
+State message:
+
+```json
+{
+  "type": "state",
+  "version": "0.1.0",
+  "unit": "celsius",
+  "target": "cpu",
+  "cpu_sensor": null,
+  "gpu_sensor": null,
+  "cpu_sensor_active": "Tctl",
+  "gpu_sensor_active": "edge",
+  "display_temp_c": 64.9,
+  "display_temp_value": 64,
+  "display_unit": "C",
+  "cpu": { "model": "...", "temp_c": 64.9, "load_pct": 17.2, "freq_mhz": 3800.0, "sensors": [{"name": "Tctl", "temp_c": 64.9}] },
+  "gpu": { "model": "...", "temp_c": 64.0, "load_pct": null, "freq_mhz": 281.0, "sensors": [{"name": "edge", "temp_c": 64.0}] },
+  "memory": { "total_gb": 30.9, "used_pct": 42.1 },
+  "disks": [{ "name": "ADATA SX6000PNP", "dev": "nvme0n1", "temp_c": 48.9 }],
+  "cooler": { "connected": false, "path": null, "usage_page": null, "error": null, "writes": 0, "last_frame": null, "last_sent_temp_c": null },
+  "timestamp_ms": 1797752606848
+}
+```
+
+Commands (one JSON object per line):
+
+| Command | Effect |
+| --- | --- |
+| `{"cmd":"get"}` | Reply with the current state to this client. |
+| `{"cmd":"ping"}` | Reply `{"type":"pong","version":"..."}`. |
+| `{"cmd":"set_unit","value":"celsius"\|"fahrenheit"}` | Switch display unit, save config, broadcast. |
+| `{"cmd":"set_target","value":"cpu"\|"gpu"}` | Switch what the LCD shows, save config, broadcast. |
+| `{"cmd":"toggle_unit"}` / `{"cmd":"toggle_target"}` | Flip and save. |
+| `{"cmd":"set_sensor","target":"cpu"\|"gpu","sensor":"Tctl"\|""}` | Optional manual hwmon label override (empty clears). Unknown labels fall back to the automatic pick. |
+
+Unknown commands or values answer `{"type":"error","message":"..."}` to the
+requesting client only; the connection stays open. Malformed JSON does the
+same. Config is written atomically (`config.json.tmp` then rename).
+
+Lifecycle:
+
+- **Single instance**: on start, if the socket accepts a connection, the new
+  process logs "another instance is already serving", sends a ping and exits
+  0. `--once` prints a JSON snapshot (config, socket path, cooler probe,
+  sensor snapshot) and exits without binding the socket; `--version` and
+  `--help` are also supported.
+- **Idle exit**: exits when it never had a client for 60 s, or 120 s after the
+  last client disconnected. While the widget is on the bar, its socket stays
+  connected so the helper stays alive.
+- **Signals**: SIGTERM/SIGINT set an atomic flag; the main loop wakes within
+  50 ms, removes the socket file and exits 0.
+
+### Widget (`BarWidget.qml`)
+
+- Settings: `showLabel`, `hideWhenDisconnected`, `daemonPath` (manifest
+  schema, read with `setting(key, default)`).
+- `Process` spawns the helper on load and from the 500 ms watchdog, throttled
+  to at most one start every 3 s. With `daemonPath` empty it runs
+  `<pluginDir>/bin/ocypusd`.
+- `Socket` lives inside a `Loader`. A Quickshell `Socket` whose peer dies
+  cannot be revived by toggling its properties, so on disconnect (or 5 s
+  without a state message) the watchdog deactivates the Loader, re-activates
+  it 150 ms later and reconnects. `SplitParser` splits NDJSON lines.
+- Clicks: left toggles the `PopupCard`; right sends `toggle_unit`; middle
+  sends `toggle_target`.
+- Unit/target buttons send `set_unit`/`set_target`; the UI updates on the
+  broadcast that follows.
+- The bar label, hero number, secondary temperature and disk temperature all
+  use the same floor-and-clamp maths as `ocypusd`, so the widget shows exactly
+  the integer the LCD receives.
+- `TextFormat: Text.PlainText` is set on every `Text`; strings come from
+  `Commons.Translations` with `i18n/en.json`.
+
+### Config (`backend/src/config.rs`)
+
+`$XDG_CONFIG_HOME/ocypus-digital-plugin/config.json`, defaults
+`unit=celsius`, `target=cpu`, no sensor overrides. Invalid values from disk
+are sanitised back to defaults on load.
+
+## Security and robustness notes
+
+- The helper never needs root. The udev rule uses `uaccess` + `MODE=0660`
+  rather than world-writable permissions.
+- Only the `usage_page == 0xFF01` interface is opened, and only for writing.
+- No shell is involved in the helper path; `daemonPath` is executed directly
+  as a single program with no arguments.
+- `/proc` and `/sys` reads and `nvidia-smi` output are parsed defensively;
+  missing files or fields become `null`/`None` rather than errors.
+- The socket lives in the user's runtime directory, created with the user's
+  umask. Commands only change the unit, target and sensor override.
+- Install refuses to leave symlinks in the plugin folder (copies files), as
+  `omarchy plugin validate` requires.
+
+## Verification (2026-12-20)
+
+| Check | Result |
+| --- | --- |
+| `cargo test --release` | 6 tests pass: vendor frame vectors, floor/clamp, BCD split, CPU load maths, rounding, nvidia-smi parsing. |
+| `python3 tests/test_ipc.py` | Passes: first snapshot, ping, set_unit/target persistence, toggles, sensor override, error replies, 1 Hz stream, single instance, clean SIGTERM with socket removal. |
+| `ocypusd --once` on the development laptop (AMD iGPU, no cooler) | CPU `Tctl` 63.1 °C, GPU `edge` 63.0 °C, memory 42 %, NVMe 48.9 °C; `cooler.connected=false`. |
+| Live Omarchy shell on the development laptop | `omarchy plugin validate` passes; widget placed on the right bar section, shows the live temperature; popup opens with hero reading, CPU/GPU and °C/°F buttons, stats, footer. Buttons tested by mouse: °C to °F and CPU to GPU updated state, LCD value (147 °F / 149 °F) and `config.json`. Killing `ocypusd` with `kill -9` made the widget respawn it and resume readings within 4 s. Reinstall replaced the running helper with the new binary. Uninstall (against a copied test folder) removed the plugin folder and its bar layout entry, leaving `shell.json` otherwise unchanged. |
+| Real iota A40 on a second desktop (Ryzen + RTX 4060) | Helper discovered the display hidraw node (`usagePage=65281`) as an unprivileged user; daemon wrote frames at 1 Hz. 30.8 °C CPU → `07ffff000300`; switched to °F → 30.6 °C = 87 °F → `07ffff000807` (matches the vendor-validated vector). GPU target read 38.2 °C from `nvidia-smi` on the RTX 4060. The test binary ran from a temporary directory and was removed afterwards; nothing was installed on that machine. |
+
+Not exercised on real hardware: unplugging/replugging the cooler while the
+daemon runs, the `EACCES` hint path, and multiple GPUs.

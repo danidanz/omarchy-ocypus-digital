@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""End-to-end check of the ocypusd socket protocol.
+
+Starts the release binary with throwaway XDG_CONFIG_HOME / XDG_RUNTIME_DIR
+directories (so it never touches the user's real settings or socket), then
+exercises state snapshots, unit/target switching, config persistence, error
+replies, ping and clean SIGTERM shutdown. No cooler is required: on a machine
+without an iota A40 the cooler block simply reports connected=false.
+
+Usage: tests/test_ipc.py [path-to-ocypusd]
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BIN = ROOT / "backend" / "target" / "release" / "ocypusd"
+
+
+class Client:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(5)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rwb", buffering=0)
+
+    def read(self):
+        line = self.file.readline()
+        if not line:
+            raise AssertionError("daemon closed the connection")
+        return json.loads(line)
+
+    def wait_state(self, predicate, what, limit=12):
+        # 1 Hz broadcasts can interleave with direct replies, so skip anything
+        # that does not match yet.
+        for _ in range(limit):
+            msg = self.read()
+            if msg.get("type") == "state" and predicate(msg):
+                return msg
+        raise AssertionError("timed out waiting for state: " + what)
+
+    def wait_message(self, predicate, what, limit=8):
+        for _ in range(limit):
+            msg = self.read()
+            if predicate(msg):
+                return msg
+        raise AssertionError("timed out waiting for message: " + what)
+
+    def send(self, command):
+        self.file.write((json.dumps(command) + "\n").encode())
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def main():
+    binary = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_BIN
+    if not binary.exists():
+        raise SystemExit(f"missing {binary}; build it with: cargo build --release --manifest-path backend/Cargo.toml")
+
+    tmp = Path(tempfile.mkdtemp(prefix="ocypusd-test-"))
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(tmp / "config")
+    env["XDG_RUNTIME_DIR"] = str(tmp / "run")
+    env["HOME"] = str(tmp / "home")
+    (tmp / "run").mkdir(parents=True)
+    (tmp / "home").mkdir()
+    sock_path = tmp / "run" / "ocypus-digital-plugin" / "daemon.sock"
+    cfg_path = tmp / "config" / "ocypus-digital-plugin" / "config.json"
+
+    proc = subprocess.Popen([str(binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 5
+        while not sock_path.exists():
+            if proc.poll() is not None:
+                raise AssertionError("daemon exited early: " + proc.stderr.read())
+            if time.time() > deadline:
+                raise AssertionError("socket never appeared")
+            time.sleep(0.05)
+
+        client = Client(str(sock_path))
+        first = client.wait_state(lambda m: True, "first snapshot")
+        for key in ("version", "unit", "target", "cpu", "gpu", "cooler", "disks", "timestamp_ms"):
+            assert key in first, f"missing key {key}"
+        assert first["unit"] == "celsius" and first["target"] == "cpu", first["unit"]
+        assert first["display_unit"] == "C"
+        assert "connected" in first["cooler"]
+        c = first["cpu"]["temp_c"]
+        expected = None if c is None else max(0, min(999, int(c)))
+        assert first["display_temp_value"] == expected, (first["display_temp_value"], expected)
+        assert isinstance(first["cpu"]["load_pct"], (int, float))
+        print("first state ok:", first["cpu"]["temp_c"], "C, display", first["display_temp_value"], first["display_unit"])
+
+        # ping -> pong
+        client.send({"cmd": "ping"})
+        pong = client.wait_message(lambda m: m.get("type") == "pong", "pong")
+        assert pong["version"] == first["version"], pong
+        print("ping ok:", pong["version"])
+
+        # unit switch persists to config.json
+        client.send({"cmd": "set_unit", "value": "fahrenheit"})
+        msg = client.wait_state(lambda m: m["unit"] == "fahrenheit", "fahrenheit")
+        assert msg["display_unit"] == "F"
+        saved = json.loads(cfg_path.read_text())
+        assert saved["unit"] == "fahrenheit" and saved["target"] == "cpu", saved
+        print("set_unit ok: display", msg["display_temp_value"], "F")
+
+        # target switch persists
+        client.send({"cmd": "set_target", "value": "gpu"})
+        msg = client.wait_state(lambda m: m["target"] == "gpu", "gpu target")
+        saved = json.loads(cfg_path.read_text())
+        assert saved["target"] == "gpu", saved
+        gpu_c = msg["gpu"]["temp_c"]
+        if gpu_c is not None:
+            expect = max(0, min(999, int((9 / 5) * gpu_c + 32)))
+            assert msg["display_temp_value"] == expect, (msg["display_temp_value"], expect)
+        print("set_target ok: gpu temp", gpu_c, "C -> display", msg["display_temp_value"], msg["display_unit"])
+
+        # toggles
+        client.send({"cmd": "toggle_unit"})
+        msg = client.wait_state(lambda m: m["unit"] == "celsius", "toggle_unit")
+        client.send({"cmd": "toggle_target"})
+        msg = client.wait_state(lambda m: m["target"] == "cpu", "toggle_target")
+        saved = json.loads(cfg_path.read_text())
+        assert saved["unit"] == "celsius" and saved["target"] == "cpu", saved
+        print("toggles ok")
+
+        # sensor override on a missing sensor keeps the automatic reading
+        client.send({"cmd": "set_sensor", "target": "cpu", "sensor": "definitely-not-a-sensor"})
+        msg = client.wait_state(lambda m: m.get("cpu_sensor") == "definitely-not-a-sensor", "sensor override")
+        # The unknown override falls back to the automatic sensor reading.
+        if msg["cpu"]["temp_c"] is not None:
+            assert msg["cpu_sensor_active"], msg
+        client.send({"cmd": "set_sensor", "target": "cpu", "sensor": ""})
+        client.wait_state(lambda m: m.get("cpu_sensor") is None, "sensor override cleared")
+        print("set_sensor ok")
+
+        # errors are reported without dropping the connection
+        client.send({"cmd": "set_unit", "value": "kelvin"})
+        err = client.wait_message(lambda m: m.get("type") == "error", "kelvin error")
+        assert "kelvin" in err["message"], err
+        client.send({"cmd": "nonsense"})
+        err = client.wait_message(lambda m: m.get("type") == "error", "unknown command error")
+        assert "nonsense" in err["message"], err
+        client.send({"cmd": "get"})
+        msg = client.wait_state(lambda m: "timestamp_ms" in m, "state after errors")
+        print("error replies ok")
+
+        # 1 Hz stream keeps flowing
+        t0 = msg["timestamp_ms"]
+        msg = client.wait_state(lambda m: m["timestamp_ms"] > t0, "next tick", limit=4)
+        assert msg["timestamp_ms"] > t0
+        print("stream ok")
+
+        # a second daemon notices the socket is taken and exits without touching anything
+        second = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=10)
+        assert second.returncode == 0 and "already serving" in second.stderr, (second.returncode, second.stderr)
+        print("single instance ok")
+
+        client.close()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        socket_gone = not sock_path.exists()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    assert proc.returncode == 0, f"daemon exit code {proc.returncode}"
+    assert socket_gone, "daemon left its socket file behind after SIGTERM"
+    print("PASS: daemon removed its socket and exited cleanly on SIGTERM")
+
+
+if __name__ == "__main__":
+    main()
