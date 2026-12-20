@@ -23,7 +23,9 @@ from the cooler (the protocol used is write-only), and multiple coolers.
 | `manifest.json` | JSON | Omarchy plugin manifest, id `danidanz.ocypus-digital`, one `bar-widget` kind. |
 | `BarWidget.qml` | QML | Thin client: `BarIconButton` + `KeyboardPanel`/`PanelKeyCatcher`. Spawns the helper, keeps a socket open, renders state, forwards commands, implements the bar panel contract (`open`/`close`/`opened`) and the keyboard cursor. |
 | `backend/` (`ocypusd`) | Rust | Sensor sampler, A40 HID sender, config store, Unix-socket server. |
-| `scripts/install.sh` | bash | Release build + copy into `~/.config/omarchy/plugins/<id>`, validation, upgrade/uninstall handling. |
+| `bin/ocypusd` | ELF | Prebuilt stripped Linux x86_64 release helper committed so `omarchy plugin add <git-url> --enable` works with no build step. |
+| `scripts/build-release.sh` | bash | Builds `backend/` in release mode with local paths remapped and writes stripped `bin/ocypusd`. |
+| `scripts/install.sh` | bash | From-source release build + plain-copy install into `~/.config/omarchy/plugins/<id>`, validation, upgrade/uninstall handling. |
 | `scripts/udev/70-ocypus-iota-a40.rules` | udev | `uaccess` on the A40's hidraw nodes. |
 
 Why a separate helper instead of pure QML? Quickshell/QML has no hidraw
@@ -34,8 +36,15 @@ crash or upgrade never takes the bar down: the widget rebuilds the connection
 and respawns the helper.
 
 Why Rust? Memory-safe parsing of `/sys` and JSON, no runtime deps, a single
-~1.1 MB binary, and the frame encoder can be unit-tested against the vendor's
-captured frames.
+~850 KB stripped binary, and the frame encoder can be unit-tested against the
+vendor's captured frames.
+
+Installation: Omarchy's `omarchy plugin add` clones the repo, validates
+`manifest.json`, copies it to `~/.config/omarchy/plugins/<id>` and enables it,
+but does not run build scripts. That is why the stripped prebuilt
+`bin/ocypusd` is committed alongside `backend/`; `scripts/install.sh` remains
+the from-source/development path. The udev rule is a separate one-time `sudo`
+step because the helper itself never runs as root.
 
 ## Data flow
 
@@ -130,7 +139,7 @@ State message:
 ```json
 {
   "type": "state",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "unit": "celsius",
   "target": "cpu",
   "cpu_sensor": null,
@@ -155,6 +164,7 @@ Commands (one JSON object per line):
 | --- | --- |
 | `{"cmd":"get"}` | Reply with the current state to this client. |
 | `{"cmd":"ping"}` | Reply `{"type":"pong","version":"..."}`. |
+| `{"cmd":"shutdown"}` | Reply `{"type":"ok"}` and exit cleanly (used by a new helper taking over from an older version). |
 | `{"cmd":"set_unit","value":"celsius"\|"fahrenheit"}` | Switch display unit, save config, broadcast. |
 | `{"cmd":"set_target","value":"cpu"\|"gpu"}` | Switch what the LCD shows, save config, broadcast. |
 | `{"cmd":"toggle_unit"}` / `{"cmd":"toggle_target"}` | Flip and save. |
@@ -175,11 +185,17 @@ thread so the client slot and threads are reclaimed promptly.
 
 Lifecycle:
 
-- **Single instance**: on start, if the socket accepts a connection, the new
-  process logs "another instance is already serving", sends a ping and exits
-  0. `--once` prints a JSON snapshot (config, socket path, cooler probe,
-  sensor snapshot) and exits without binding the socket; `--version` and
-  `--help` are also supported.
+- **Single instance and version handoff**: on start, if the socket accepts a
+  connection, the new process sends a ping and reads the pong version. If the
+  version matches, it logs "another instance is already serving" and exits 0.
+  If the version differs (for example after `omarchy plugin update` replaced
+  `bin/ocypusd` while the old helper was still running), it sends
+  `{"cmd":"shutdown"}`, waits up to 3 s for the old socket to go away, and then
+  binds its own socket. If the old helper does not exit in time, the new one
+  logs that and exits 0 so two helpers never write the cooler at once.
+  `--once` prints a JSON snapshot (config, socket path, cooler probe, sensor
+  snapshot) and exits without binding the socket; `--version` and `--help` are
+  also supported.
 - **Idle exit**: exits when it never had a client for 60 s, or 120 s after the
   last client disconnected. While the widget is on the bar, its socket stays
   connected so the helper stays alive.
@@ -192,7 +208,9 @@ Lifecycle:
   schema, read with `setting(key, default)`).
 - `Process` spawns the helper on load and from the 500 ms watchdog, throttled
   to at most one start every 3 s. With `daemonPath` empty it runs
-  `<pluginDir>/bin/ocypusd`.
+  `<pluginDir>/bin/ocypusd`, which is either the committed prebuilt helper from
+  `omarchy plugin add` or the locally built copy installed by
+  `scripts/install.sh`.
 - `Socket` lives inside a `Loader`. A Quickshell `Socket` whose peer dies
   cannot be revived by toggling its properties, so on disconnect (or 5 s
   without a state message) the watchdog deactivates the Loader, re-activates

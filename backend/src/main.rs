@@ -253,6 +253,11 @@ fn handle_command(
                 reply(client, serde_json::json!({"type": "pong", "version": VERSION}));
                 return;
             }
+            "shutdown" => {
+                reply(client, serde_json::json!({"type": "ok"}));
+                STOP.store(true, Ordering::SeqCst);
+                return;
+            }
             "set_unit" => {
                 let arg = value.get("value").and_then(|v| v.as_str()).unwrap_or("");
                 let next = match arg {
@@ -354,9 +359,66 @@ struct DaemonPaths {
 fn run_daemon() -> Result<(), String> {
     let socket = config::socket_path();
     if let Ok(mut existing) = UnixStream::connect(&socket) {
-        let _ = existing.write_all(b"{\"cmd\":\"ping\"}\n");
-        eprintln!("[ocypusd] another instance is already serving {}", socket.display());
-        return Ok(());
+        // An updated helper may be launched while the previous one is still
+        // serving (for example after `omarchy plugin update`). Ask it what
+        // version it is; replace a different version so the new binary wins.
+        let _ = existing.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = existing.set_write_timeout(Some(Duration::from_millis(500)));
+        let existing_version = if existing.write_all(b"{\"cmd\":\"ping\"}\n").is_ok() {
+            let mut reader = BufReader::new(&mut existing);
+            let mut found = None;
+            for _ in 0..8 {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                            if value.get("type").and_then(|v| v.as_str()) == Some("pong") {
+                                found = value
+                                    .get("version")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if existing_version.as_deref() == Some(VERSION) {
+            eprintln!("[ocypusd] another instance is already serving {}", socket.display());
+            return Ok(());
+        }
+        if let Some(previous) = existing_version {
+            let _ = existing.write_all(b"{\"cmd\":\"shutdown\"}\n");
+            drop(existing);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if UnixStream::connect(&socket).is_err() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "[ocypusd] older instance v{} is still serving {}; stop it to finish the update",
+                        previous,
+                        socket.display()
+                    );
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!(
+                "[ocypusd] replaced older instance v{} on {}",
+                previous,
+                socket.display()
+            );
+        } else {
+            eprintln!("[ocypusd] another instance is already serving {}", socket.display());
+            return Ok(());
+        }
     }
     if let Some(parent) = socket.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {}", parent.display(), e))?;

@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -63,6 +64,88 @@ class Client:
             self.sock.close()
         except OSError:
             pass
+
+
+def test_replaces_older_instance(binary):
+    """A new helper takes over from a running helper with a different version."""
+    tmp = Path(tempfile.mkdtemp(prefix="ocypusd-handoff-"))
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(tmp / "config")
+    env["XDG_RUNTIME_DIR"] = str(tmp / "run")
+    env["HOME"] = str(tmp / "home")
+    (tmp / "run").mkdir(parents=True)
+    (tmp / "home").mkdir()
+    sock_path = tmp / "run" / "ocypus-digital-plugin" / "daemon.sock"
+    sock_path.parent.mkdir(parents=True)
+
+    ready = threading.Event()
+    shutdown_seen = threading.Event()
+
+    def fake_old():
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            ready.set()
+            conn, _ = srv.accept()
+            with conn:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                conn.sendall(b'{"type":"pong","version":"0.0.0"}\n')
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                if b"shutdown" in data:
+                    shutdown_seen.set()
+        finally:
+            srv.close()
+            try:
+                sock_path.unlink()
+            except FileNotFoundError:
+                pass
+
+    old = threading.Thread(target=fake_old, daemon=True)
+    old.start()
+    assert ready.wait(2), "fake older helper did not start"
+
+    proc = subprocess.Popen(
+        [str(binary)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        client = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if shutdown_seen.is_set() and sock_path.exists():
+                try:
+                    candidate = Client(str(sock_path))
+                    state = candidate.wait_state(lambda m: True, "handoff state")
+                    if state["version"] != "0.0.0":
+                        client = candidate
+                        break
+                    candidate.close()
+                except (OSError, AssertionError):
+                    pass
+            time.sleep(0.05)
+        assert shutdown_seen.is_set(), "new helper did not ask the older instance to shut down"
+        assert client is not None, "new helper did not take over the socket"
+        client.send({"cmd": "shutdown"})
+        client.close()
+        proc.wait(timeout=5)
+        assert proc.returncode == 0, f"helper exit code {proc.returncode}: {proc.stderr.read()}"
+        assert not sock_path.exists(), "helper left its socket behind after shutdown command"
+        print("version handoff and shutdown command ok")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
@@ -294,6 +377,9 @@ def main():
     assert proc.returncode == 0, f"daemon exit code {proc.returncode}"
     assert socket_gone, "daemon left its socket file behind after SIGTERM"
     print("PASS: daemon removed its socket and exited cleanly on SIGTERM")
+
+    test_replaces_older_instance(binary)
+    print("PASS: version handoff and shutdown command")
 
 
 if __name__ == "__main__":

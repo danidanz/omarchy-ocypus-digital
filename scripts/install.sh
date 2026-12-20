@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Build ocypusd and install the Ocypus Digital bar widget into the current
-# user's Omarchy plugins folder. No root, no network.
+# Build ocypusd from this checkout and install the Ocypus Digital bar widget
+# into the current user's Omarchy plugins folder. No root, no network.
 #
-#   ./scripts/install.sh            build and install/update the plugin
+# This is the local from-source path; normal installs use Omarchy's plugin
+# manager instead (the repo ships a prebuilt bin/ocypusd):
+#   omarchy plugin add https://github.com/danidanz/omarchy-ocypus-digital.git --enable
+#
+#   ./scripts/install.sh            build and install/update the plugin as a plain copy
 #   ./scripts/install.sh --uninstall remove the plugin (and its helper)
 set -euo pipefail
 
@@ -53,14 +57,20 @@ fi
 
 command -v cargo >/dev/null || { echo "install.sh: cargo is required to build ocypusd" >&2; exit 1; }
 
+if [ -d "$PLUGIN_DIR/.git" ]; then
+  echo "install.sh: note: replacing the git-managed plugin in $PLUGIN_DIR with a plain copy." >&2
+  echo "install.sh: standard updates use: omarchy plugin update danidanz.ocypus-digital" >&2
+fi
+
 echo "building ocypusd (release)..."
-cargo build --release --manifest-path "$ROOT/backend/Cargo.toml"
+cargo build --release --locked --manifest-path "$ROOT/backend/Cargo.toml"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/i18n" "$TMP/bin"
+mkdir -p "$TMP/i18n" "$TMP/bin" "$TMP/scripts/udev"
 cp "$ROOT/manifest.json" "$ROOT/BarWidget.qml" "$TMP/"
 cp "$ROOT"/i18n/*.json "$TMP/i18n/"
+cp "$ROOT/scripts/udev/70-ocypus-iota-a40.rules" "$TMP/scripts/udev/"
 cp "$ROOT/backend/target/release/$BIN_NAME" "$TMP/bin/$BIN_NAME"
 chmod 755 "$TMP/bin/$BIN_NAME"
 

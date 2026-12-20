@@ -42,36 +42,49 @@ daemon.
 
 ## Requirements
 
-- Omarchy with the Quickshell shell (the `qs.Ui` widget kit).
-- A Rust toolchain (`cargo`) for building `ocypusd`. The installed plugin is a
-  self-contained binary; Rust is not needed at runtime.
+- Omarchy with the Quickshell shell (the `qs.Ui` widget kit), on Linux x86_64.
+- The repository ships a stripped prebuilt helper (`bin/ocypusd`), so the
+  standard install needs no Rust toolchain. Rust (`cargo`) is only needed to
+  rebuild the helper from `backend/` or use the from-source installer.
 - An Ocypus iota A40 for the LCD part. Without one, everything except the
   cooler output still works.
 
 ## Install
 
-From the root of this repository:
+Use Omarchy's standard plugin install:
 
 ```bash
-./scripts/install.sh
+omarchy plugin add https://github.com/danidanz/omarchy-ocypus-digital.git --enable
 ```
 
-`install.sh` builds `ocypusd` in release mode, copies the plugin files and
-binary to `~/.config/omarchy/plugins/danidanz.ocypus-digital/`, validates the
-manifest with `omarchy plugin validate`, and stops any helper from an older
-install so the reloaded widget starts the new binary. It never uses `sudo`.
-
-Put the widget on the right side of the bar:
+Omarchy clones the repository to
+`~/.config/omarchy/plugins/danidanz.ocypus-digital`, validates the manifest,
+enables the widget and puts it on the bar (the manifest's default section is
+`right`). Because `bin/ocypusd` is included in the repository, this needs no
+build step and no `sudo`. Add `--yes` to skip the confirmation and bar-section
+prompts. If you added it without `--enable`, enable it later with:
 
 ```bash
-omarchy bar put danidanz.ocypus-digital --section right
+omarchy plugin enable danidanz.ocypus-digital --section right
 ```
 
-The shell picks up third-party plugins automatically; no logout is needed.
-When updating files of a plugin that is already loaded, run
-`omarchy restart shell` if the bar still shows the previous version: the
+If you previously installed a plain copy with `./scripts/install.sh`, remove
+it first (`./scripts/install.sh --uninstall`) so the plugin folder is free for
+the git-managed install. The shell picks up third-party plugins automatically;
+no logout is needed. When updating files of a plugin that is already loaded,
+run `omarchy restart shell` if the bar still shows the previous version: the
 running shell can keep an already-compiled QML component cached until it
 restarts.
+
+### Update
+
+```bash
+omarchy plugin update danidanz.ocypus-digital
+```
+
+This fast-forwards the git-managed plugin folder and reloads the plugin. When
+a newer helper starts while an older `ocypusd` is still serving, the new binary
+asks the old instance to shut down and takes over the socket.
 
 ### udev rule for the cooler
 
@@ -80,7 +93,7 @@ shipped rule once so your user can write to the A40 and let the helper reset a
 stalled USB interface:
 
 ```bash
-sudo install -m 644 scripts/udev/70-ocypus-iota-a40.rules /etc/udev/rules.d/
+sudo install -m 644 ~/.config/omarchy/plugins/danidanz.ocypus-digital/scripts/udev/70-ocypus-iota-a40.rules /etc/udev/rules.d/
 sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb
 ```
@@ -89,6 +102,29 @@ The rule matches `idVendor=1a2c`, `idProduct=434d` and tags both device nodes
 with `uaccess`, which grants the active seat user read/write access. Replug
 the cooler (or re-run the trigger) after installing the rule. If the widget
 says "permission denied opening /dev/hidrawN", the rule is not active yet.
+
+### From a source checkout
+
+For local development or a custom build, the repository also keeps a
+from-source installer:
+
+```bash
+./scripts/install.sh
+```
+
+It builds `ocypusd` in release mode (requires Rust/cargo), copies the plugin
+files and binary to `~/.config/omarchy/plugins/danidanz.ocypus-digital/` as a
+plain folder, validates the manifest, and stops any helper from an older
+install. It never uses `sudo`. This is not a git-managed plugin, so use
+`omarchy plugin add` for normal installation and `omarchy plugin update` for
+updates. Enable the widget on the bar after a plain-copy install with:
+
+```bash
+omarchy plugin enable danidanz.ocypus-digital --section right
+```
+
+To rebuild the committed helper after backend changes, run
+`./scripts/build-release.sh`.
 
 ## Use
 
@@ -219,11 +255,11 @@ good frames: `07ffff000301` (31 °C), `07ffff000807` (87 °F), `07ffff000000`
 ## Development
 
 ```bash
-cargo build --release --manifest-path backend/Cargo.toml
-cargo test --release --manifest-path backend/Cargo.toml   # frame + parser unit tests
-python3 tests/test_ipc.py                                 # daemon socket integration test
-omarchy plugin validate ~/.config/omarchy/plugins/danidanz.ocypus-digital
-omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --out /tmp/ocypus.png
+./scripts/build-release.sh                               # rebuild bin/ocypusd
+cargo test --release --manifest-path backend/Cargo.toml  # frame + parser unit tests
+python3 tests/test_ipc.py bin/ocypusd                    # daemon socket integration test
+omarchy plugin validate .
+omarchy agent look plugin . --out /tmp/ocypus.png
 ```
 
 `tests/test_ipc.py` runs the release binary with throwaway `XDG_CONFIG_HOME`
@@ -235,12 +271,14 @@ Repository layout:
 manifest.json              Omarchy plugin manifest (id danidanz.ocypus-digital)
 BarWidget.qml              bar button + KeyboardPanel, thin socket client
 i18n/en.json               translatable strings
+bin/ocypusd                prebuilt stripped x86_64 helper (used by omarchy plugin add)
 backend/                   Rust crate `ocypusd`
   src/main.rs              daemon loop, socket server, commands, signal handling
   src/sensors.rs           /proc + /sys + nvidia-smi sensor collection
   src/hid.rs               A40 discovery, frame encoding, reconnect
   src/config.rs            config.json load/save and XDG paths
-scripts/install.sh         build + install into ~/.config/omarchy/plugins
+scripts/build-release.sh   rebuild + strip bin/ocypusd from backend/
+scripts/install.sh         from-source build + plain-copy install into ~/.config/omarchy/plugins
 scripts/udev/              udev rule for the cooler's hidraw node
 tests/test_ipc.py          end-to-end socket protocol test
 docs/DESIGN.md             protocol, IPC schema, design decisions
@@ -253,13 +291,19 @@ start with [AGENTS.md](AGENTS.md).
 
 ## Uninstall
 
+With the standard install:
+
 ```bash
-./scripts/install.sh --uninstall
+omarchy plugin remove danidanz.ocypus-digital
 ```
 
-That stops the helper, deletes the plugin folder and removes the widget from
-the bar layout in `~/.config/omarchy/shell.json` (only that entry; the shell
-reloads automatically). Optional leftovers:
+That disables the plugin, removes the widget from the bar layout and deletes
+`~/.config/omarchy/plugins/danidanz.ocypus-digital`. For a plain copy made with
+`./scripts/install.sh`, use `./scripts/install.sh --uninstall` instead; it
+stops the helper, deletes the folder and removes the widget from the bar layout
+in `~/.config/omarchy/shell.json`. The helper exits after the widget
+disconnects; `pkill -x ocypusd` stops it immediately if needed. Optional
+leftovers:
 
 ```bash
 rm -rf ~/.config/ocypus-digital-plugin                          # saved settings

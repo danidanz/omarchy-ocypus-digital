@@ -28,31 +28,37 @@ tokens, private hostnames or full home directory paths.
 Requirements:
 
 - Omarchy with the Quickshell shell (`qs.Ui` widget kit).
-- A Rust toolchain (`cargo`) to build `ocypusd`.
+- A Rust toolchain (`cargo`) and `strip` to rebuild `ocypusd`.
 - Optional: Python 3 for the socket integration test.
 - Optional: an Ocypus iota A40 for hardware checks.
 
-Build and test from the repository root:
+The repository ships a stripped prebuilt `bin/ocypusd` so standard users can
+install with `omarchy plugin add` without Rust. Rebuild it whenever `backend/`
+changes and commit the binary with the source change:
 
 ```bash
-cargo build --release --manifest-path backend/Cargo.toml
+./scripts/build-release.sh
 cargo test --release --manifest-path backend/Cargo.toml
-python3 tests/test_ipc.py
+python3 tests/test_ipc.py bin/ocypusd
 ```
 
-Install into your local Omarchy plugins folder:
+Standard install and update use Omarchy's plugin manager:
 
 ```bash
-./scripts/install.sh
-omarchy restart shell
+omarchy plugin add https://github.com/danidanz/omarchy-ocypus-digital.git --enable
+omarchy plugin update danidanz.ocypus-digital
 ```
 
-`omarchy restart shell` is recommended after replacing plugin QML files,
-because the running shell can keep an old compiled component cached.
+For local development, `./scripts/install.sh` builds `ocypusd` from the
+checkout and installs a plain (non-git) copy into your local Omarchy plugins
+folder; it stops any old helper first. `omarchy restart shell` is recommended
+after replacing plugin QML files, because the running shell can keep an old
+compiled component cached.
 
 Useful checks:
 
 ```bash
+omarchy plugin validate .
 omarchy plugin validate ~/.config/omarchy/plugins/danidanz.ocypus-digital
 omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --out /tmp/ocypus.png
 ```
@@ -69,8 +75,12 @@ omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --ou
     writes it to hidraw.
   - `main.rs`: socket server, commands, state broadcast and lifecycle.
   - `config.rs`: `config.json` load/save under the XDG config directory.
-- `scripts/install.sh`: builds, installs or uninstalls the plugin and stops
-  old helper processes safely.
+- `bin/ocypusd`: stripped prebuilt Linux x86_64 helper committed for the
+  standard `omarchy plugin add` install.
+- `scripts/build-release.sh`: builds the release helper with local paths
+  remapped and strips it into `bin/ocypusd`.
+- `scripts/install.sh`: from-source build, plain-copy install, uninstall and
+  safe stopping of old helper processes.
 - `scripts/udev/`: the `uaccess` udev rule for the cooler.
 - `tests/test_ipc.py`: end-to-end socket protocol test with temporary config
   and runtime directories.
@@ -79,8 +89,12 @@ omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --ou
 ## Coding guidelines
 
 - **Rust:** keep the helper dependency-light and warning-free. Run
-  `cargo test --release` before opening a pull request. Add or update unit
-  tests for frame encoding, parsing or maths changes. Never require root and
+  `cargo test --release` and `python3 tests/test_ipc.py bin/ocypusd` before
+  opening a pull request. Add or update unit or protocol tests for frame
+  encoding, parsing, IPC or maths changes. After changing `backend/`, run
+  `./scripts/build-release.sh` and commit the updated `bin/ocypusd`; bump
+  `backend/Cargo.toml` and `manifest.json` versions when the helper changes so
+  running helpers can hand over to the new binary. Never require root and
   never open hidraw interfaces other than the cooler display interface.
 - **QML:** follow the existing `qs.Ui` patterns, keep all visible text
   translatable through `i18n/en.json`, and set `textFormat: Text.PlainText`
@@ -116,7 +130,8 @@ requests.
 
 - Explain what changed and why.
 - List the checks you ran (`cargo test`, `tests/test_ipc.py`,
-  `omarchy plugin validate`, live shell test).
+  `omarchy plugin validate`, live shell test). If `backend/` changed, confirm
+  `bin/ocypusd` was rebuilt with `./scripts/build-release.sh`.
 - State which hardware you tested on (at least the cooler model and whether
   it was attached and writing frames), or say clearly that hardware was not
   exercised.

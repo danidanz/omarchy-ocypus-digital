@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "danidanz.ocypus-digital",
   "name": "Ocypus Digital",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "dani",
   "license": "MIT",
   "description": "CPU and GPU temperatures in the Omarchy bar, with control of the Ocypus iota A40 round LCD.",

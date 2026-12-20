@@ -1,5 +1,4 @@
 backend/target/
-bin/
 reports/
 *.log
 *.png
