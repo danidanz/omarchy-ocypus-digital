@@ -233,7 +233,11 @@ scripts/install.sh         build + install into ~/.config/omarchy/plugins
 scripts/udev/              udev rule for the cooler's hidraw node
 tests/test_ipc.py          end-to-end socket protocol test
 docs/DESIGN.md             protocol, IPC schema, design decisions
+CONTRIBUTING.md            how to report bugs, test and contribute
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow, test
+commands and guidelines for adding another cooler model.
 
 ## Uninstall
 
