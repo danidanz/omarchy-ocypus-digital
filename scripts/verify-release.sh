@@ -5,7 +5,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="docker.io/library/archlinux:base-devel-20261213.0.638843"
+# Digest for the manifest list tagged base-devel-20261213.0.638843.
+IMAGE="docker.io/library/archlinux@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a"
 MODE="verify"
 
 case "${1:-}" in
@@ -41,16 +42,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+COMMIT="$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}')"
 if [ "$MODE" = "update" ]; then
   (cd "$ROOT" && git ls-files -co --exclude-standard -z | tar --null -T - -cf -) | tar -x -C "$TMP"
 else
-  git -C "$ROOT" archive HEAD | tar -x -C "$TMP"
+  git -C "$ROOT" archive "$COMMIT" | tar -x -C "$TMP"
 fi
 
 "$RUNTIME" run --rm -v "$TMP":/src -w /src "$IMAGE" bash -lc '
 set -euo pipefail
 # Pinned toolchain environment used for the committed release helper.
-pacman -U --noconfirm \
+pacman -U --noconfirm --disable-download-timeout \
   https://archive.archlinux.org/packages/c/compiler-rt/compiler-rt-23.1.7-3-x86_64.pkg.tar.zst \
   https://archive.archlinux.org/packages/l/libedit/libedit-20260512_3.1-1-x86_64.pkg.tar.zst \
   https://archive.archlinux.org/packages/l/libgit2/libgit2-1%3A1.9.8-1-x86_64.pkg.tar.zst \
@@ -73,17 +75,19 @@ if [ "$MODE" = "update" ]; then
   exit 0
 fi
 
-EXPECTED="$(sha256sum "$ROOT/bin/ocypusd" | awk '{print $1}')"
+# Compare only against blobs committed at $COMMIT, never the working tree.
+mkdir -p "$TMP/committed/bin"
+git -C "$ROOT" cat-file blob "$COMMIT:bin/ocypusd" > "$TMP/committed/bin/ocypusd"
+git -C "$ROOT" cat-file blob "$COMMIT:bin/ocypusd.sha256" > "$TMP/committed/bin/ocypusd.sha256"
+
+EXPECTED="$(sha256sum "$TMP/committed/bin/ocypusd" | awk '{print $1}')"
 ACTUAL="$(sha256sum "$TMP/bin/ocypusd" | awk '{print $1}')"
-COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 echo "commit:                $COMMIT"
 echo "committed bin/ocypusd: $EXPECTED"
 echo "rebuilt bin/ocypusd:   $ACTUAL"
-if ! cmp -s "$ROOT/bin/ocypusd" "$TMP/bin/ocypusd"; then
+if ! cmp -s "$TMP/committed/bin/ocypusd" "$TMP/bin/ocypusd"; then
   echo "verify-release.sh: rebuilt helper does not match committed bin/ocypusd" >&2
   exit 1
 fi
-if [ -f "$ROOT/bin/ocypusd.sha256" ]; then
-  (cd "$ROOT" && sha256sum -c bin/ocypusd.sha256)
-fi
+(cd "$TMP/committed" && sha256sum -c bin/ocypusd.sha256)
 echo "OK: bin/ocypusd matches source at $COMMIT"

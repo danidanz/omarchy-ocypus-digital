@@ -20,7 +20,8 @@ the committed binary matches the source revision.
 
 The official `bin/ocypusd` is built in:
 
-- Container image: `docker.io/library/archlinux:base-devel-20261213.0.638843`
+- Container image: `docker.io/library/archlinux@sha256:77c25013573c376b92eb96021aa0e2920d7430c0cb81c44dcfe98838d4b05b4a`
+  (the manifest list tagged `base-devel-20261213.0.638843`, pinned by digest)
 - Toolchain and libraries fetched from `archive.archlinux.org` at exact
   versions listed in `scripts/verify-release.sh` (Rust `1:1.100.1-2`, LLVM
   `23.1.7-3`, binutils `2.47-4`, glibc `2.44+r95+ga19add984c22-1`).
@@ -47,9 +48,10 @@ packages, plus Cargo crate downloads:
 ```
 
 The script exports the exact `HEAD` commit with `git archive`, builds
-`bin/ocypusd` inside the pinned container, compares it byte-for-byte with the
-committed `bin/ocypusd`, checks `bin/ocypusd.sha256`, and exits non-zero on any
-mismatch.
+`bin/ocypusd` inside the digest-pinned container, compares it byte-for-byte
+with the `bin/ocypusd` blob committed at `HEAD` (never the working-tree file),
+checks the committed `bin/ocypusd.sha256` blob, and exits non-zero on any
+mismatch. It prints the commit and both checksums on success.
 
 Quick checksum check without rebuilding:
 

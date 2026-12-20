@@ -114,10 +114,12 @@ from-source installer:
 
 It builds `ocypusd` in release mode (requires Rust/cargo), stages the plugin
 files and binary next to `~/.config/omarchy/plugins/danidanz.ocypus-digital/` as a
-plain folder, validates the staged copy first, and stops any helper from an
-older install only after validation passes. It refuses to replace or remove a
-git-managed checkout installed with `omarchy plugin add`. It never uses
-`sudo`. This is not a git-managed plugin, so use `omarchy plugin add` for
+plain folder, requires `omarchy plugin validate` to pass on the staged copy
+first, and stops any helper from an older install only after validation passes.
+It refuses to replace or remove any git-managed checkout, including clones,
+linked worktrees and separate git directories installed with
+`omarchy plugin add`. It never uses `sudo`. This is not a git-managed plugin,
+so use `omarchy plugin add` for
 normal installation and `omarchy plugin update` for updates. Enable the widget
 on the bar after a plain-copy install with:
 

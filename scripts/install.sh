@@ -33,9 +33,10 @@ stop_helpers() {
 }
 
 # Git-managed plugins installed with `omarchy plugin add` belong to Omarchy's
-# plugin manager. Never replace or remove them here.
+# plugin manager. A plain clone has a `.git` directory; linked worktrees and
+# `--separate-git-dir` checkouts have a `.git` file. Protect all of them.
 ensure_not_git_managed() {
-  if [ -d "$PLUGIN_DIR/.git" ]; then
+  if [ -e "$PLUGIN_DIR/.git" ] || [ -L "$PLUGIN_DIR/.git" ]; then
     echo "install.sh: $PLUGIN_DIR is a git-managed plugin; leaving it untouched." >&2
     echo "install.sh: update it with: omarchy plugin update $PLUGIN_ID" >&2
     echo "install.sh: or remove it first with: omarchy plugin remove $PLUGIN_ID" >&2
@@ -68,6 +69,10 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 ensure_not_git_managed
+if ! command -v omarchy >/dev/null 2>&1 || [ ! -x "$(command -v omarchy)" ]; then
+  echo "install.sh: omarchy is required to validate the plugin before installation" >&2
+  exit 1
+fi
 command -v cargo >/dev/null || { echo "install.sh: cargo is required to build ocypusd" >&2; exit 1; }
 
 echo "building ocypusd (release)..."
@@ -94,9 +99,7 @@ chmod 755 "$STAGE/bin/$BIN_NAME"
 
 # Validate the complete replacement while the current installation is still
 # untouched, then switch folders only after validation succeeds.
-if command -v omarchy >/dev/null && [ -x "$(command -v omarchy)" ]; then
-  omarchy plugin validate "$STAGE" || { echo "install.sh: plugin validation failed; leaving $PLUGIN_DIR unchanged" >&2; exit 1; }
-fi
+omarchy plugin validate "$STAGE" || { echo "install.sh: plugin validation failed; leaving $PLUGIN_DIR unchanged" >&2; exit 1; }
 
 # Stop a helper left over from a previous install so the reloaded widget
 # starts the freshly built binary (it respawns within a second).

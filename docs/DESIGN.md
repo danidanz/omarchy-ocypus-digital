@@ -26,7 +26,7 @@ from the cooler (the protocol used is write-only), and multiple coolers.
 | `bin/ocypusd` | ELF | Prebuilt stripped Linux x86_64 release helper committed so `omarchy plugin add <git-url> --enable` works with no build step. Checksum in `bin/ocypusd.sha256`. |
 | `scripts/build-release.sh` | bash | Builds `backend/` in release mode with local paths remapped and writes stripped `bin/ocypusd`. |
 | `scripts/verify-release.sh` | bash | Rebuilds `bin/ocypusd` from source in a pinned Arch Linux container and compares it byte-for-byte with the committed binary; `--update` regenerates it. |
-| `scripts/install.sh` | bash | From-source release build + validated staged plain-copy install into `~/.config/omarchy/plugins/<id>`, preserving git-managed checkouts, upgrade/uninstall handling. |
+| `scripts/install.sh` | bash | From-source release build + validated staged plain-copy install into `~/.config/omarchy/plugins/<id>`, preserving git-managed checkouts including worktrees and separate git dirs, upgrade/uninstall handling. |
 | `scripts/udev/70-ocypus-iota-a40.rules` | udev | `uaccess` on the A40's hidraw nodes. |
 
 Why a separate helper instead of pure QML? Quickshell/QML has no hidraw
@@ -270,9 +270,10 @@ are sanitised back to defaults on load.
   count, bounded per-client output queue with non-blocking sends, 2 s write
   deadline, 4096-byte command line cap, and socket shutdown on thread exit.
 - Install refuses to leave symlinks in the plugin folder (copies files), as
-  `omarchy plugin validate` requires. `scripts/install.sh` validates a staged
-  replacement before switching folders and refuses to replace or remove a
-  git-managed plugin checkout.
+  `omarchy plugin validate` requires. `scripts/install.sh` requires
+  `omarchy plugin validate` on a staged replacement before switching folders
+  and refuses to replace or remove any git-managed plugin checkout (clone,
+  linked worktree or separate git directory).
 
 ## Verification (2026-12-20)
 

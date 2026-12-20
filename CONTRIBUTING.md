@@ -58,9 +58,10 @@ omarchy plugin update danidanz.ocypus-digital
 
 For local development, `./scripts/install.sh` builds `ocypusd` from the
 checkout and installs a plain (non-git) copy into your local Omarchy plugins
-folder. It validates the staged replacement before switching folders, refuses
-to replace or remove git-managed `omarchy plugin add` checkouts, and stops any
-old helper only after validation passes. `omarchy restart shell` is recommended
+folder. It requires `omarchy plugin validate` on the staged replacement before
+switching folders, refuses to replace or remove any git-managed checkout
+(clone, linked worktree or separate git directory), and stops any old helper
+only after validation passes. `omarchy restart shell` is recommended
 after replacing plugin QML files, because the running shell can keep an old
 compiled component cached.
 

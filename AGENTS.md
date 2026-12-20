@@ -18,8 +18,10 @@ Guidance for AI coding agents working in this repository. Read `README.md`,
   `./scripts/verify-release.sh`, and commit `bin/ocypusd` with the checksum.
   A new helper shuts down an older-version instance and takes over its socket.
 - `scripts/install.sh` is the plain-copy development path. It must never
-  replace or remove a git-managed `omarchy plugin add` checkout, and must
-  validate a staged replacement before switching folders.
+  replace or remove a git-managed `omarchy plugin add` checkout (clone,
+  linked worktree or separate git directory), and must require
+  `omarchy plugin validate` to pass on a staged replacement before switching
+  folders.
 - Only the Ocypus iota A40 is supported: USB ID `1A2C:434D`, display interface
   usage page `0xFF01`, logical frame `07 FF FF <hundreds> <tens> <ones>` padded
   to the 64-byte HID report (report ID 7 + 63-byte payload).
