@@ -2,6 +2,8 @@
 # Build the release helper and write the stripped Linux x86_64 binary to
 # bin/ocypusd. Commit that binary after changing backend/ so the standard
 # `omarchy plugin add <git-url> --enable` flow ships a ready-to-run helper.
+# For the pinned container build used by the committed binary and its
+# byte-for-byte verification, see scripts/verify-release.sh and docs/RELEASE.md.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

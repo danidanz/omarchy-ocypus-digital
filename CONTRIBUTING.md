@@ -33,14 +33,21 @@ Requirements:
 - Optional: an Ocypus iota A40 for hardware checks.
 
 The repository ships a stripped prebuilt `bin/ocypusd` so standard users can
-install with `omarchy plugin add` without Rust. Rebuild it whenever `backend/`
-changes and commit the binary with the source change:
+install with `omarchy plugin add` without Rust. The committed binary is built
+and verified in the pinned Arch Linux container described in
+[`docs/RELEASE.md`](docs/RELEASE.md). After changing `backend/`, commit the
+source changes, rebuild the official binary, and commit the binary with its
+checksum:
 
 ```bash
-./scripts/build-release.sh
+./scripts/verify-release.sh --update
+./scripts/verify-release.sh
 cargo test --release --manifest-path backend/Cargo.toml
 python3 tests/test_ipc.py bin/ocypusd
 ```
+
+A native `./scripts/build-release.sh` is available for quick development
+builds, but may differ byte-for-byte from the pinned-container release binary.
 
 Standard install and update use Omarchy's plugin manager:
 
@@ -51,7 +58,9 @@ omarchy plugin update danidanz.ocypus-digital
 
 For local development, `./scripts/install.sh` builds `ocypusd` from the
 checkout and installs a plain (non-git) copy into your local Omarchy plugins
-folder; it stops any old helper first. `omarchy restart shell` is recommended
+folder. It validates the staged replacement before switching folders, refuses
+to replace or remove git-managed `omarchy plugin add` checkouts, and stops any
+old helper only after validation passes. `omarchy restart shell` is recommended
 after replacing plugin QML files, because the running shell can keep an old
 compiled component cached.
 
@@ -77,11 +86,15 @@ omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --ou
   - `config.rs`: `config.json` load/save under the XDG config directory.
 - `bin/ocypusd`: stripped prebuilt Linux x86_64 helper committed for the
   standard `omarchy plugin add` install.
-- `scripts/build-release.sh`: builds the release helper with local paths
-  remapped and strips it into `bin/ocypusd`.
-- `scripts/install.sh`: from-source build, plain-copy install, uninstall and
-  safe stopping of old helper processes.
+- `bin/ocypusd.sha256`: checksum of the committed helper.
+- `scripts/build-release.sh`: native release build with local paths remapped
+  and symbols stripped into `bin/ocypusd`.
+- `scripts/verify-release.sh`: pinned-container rebuild and byte-for-byte
+  comparison (or `--update` to regenerate `bin/ocypusd` and its checksum).
+- `scripts/install.sh`: from-source build, validated staged plain-copy install,
+  uninstall and safe stopping of old helper processes.
 - `scripts/udev/`: the `uaccess` udev rule for the cooler.
+- `docs/RELEASE.md`: pinned build environment, checksum and verification steps.
 - `tests/test_ipc.py`: end-to-end socket protocol test with temporary config
   and runtime directories.
 - `docs/DESIGN.md`: protocol details, IPC schema and design decisions.
@@ -91,10 +104,11 @@ omarchy agent look plugin ~/.config/omarchy/plugins/danidanz.ocypus-digital --ou
 - **Rust:** keep the helper dependency-light and warning-free. Run
   `cargo test --release` and `python3 tests/test_ipc.py bin/ocypusd` before
   opening a pull request. Add or update unit or protocol tests for frame
-  encoding, parsing, IPC or maths changes. After changing `backend/`, run
-  `./scripts/build-release.sh` and commit the updated `bin/ocypusd`; bump
-  `backend/Cargo.toml` and `manifest.json` versions when the helper changes so
-  running helpers can hand over to the new binary. Never require root and
+  encoding, parsing, IPC or maths changes. After changing `backend/`, bump
+  `backend/Cargo.toml` and `manifest.json` versions, then run
+  `./scripts/verify-release.sh --update` and `./scripts/verify-release.sh`,
+  and commit `bin/ocypusd` plus `bin/ocypusd.sha256` with the source change;
+  running helpers then hand over to the new binary. Never require root and
   never open hidraw interfaces other than the cooler display interface.
 - **QML:** follow the existing `qs.Ui` patterns, keep all visible text
   translatable through `i18n/en.json`, and set `textFormat: Text.PlainText`
@@ -131,7 +145,8 @@ requests.
 - Explain what changed and why.
 - List the checks you ran (`cargo test`, `tests/test_ipc.py`,
   `omarchy plugin validate`, live shell test). If `backend/` changed, confirm
-  `bin/ocypusd` was rebuilt with `./scripts/build-release.sh`.
+  `bin/ocypusd` and `bin/ocypusd.sha256` were rebuilt with
+  `./scripts/verify-release.sh --update` and pass `./scripts/verify-release.sh`.
 - State which hardware you tested on (at least the cooler model and whether
   it was attached and writing frames), or say clearly that hardware was not
   exercised.

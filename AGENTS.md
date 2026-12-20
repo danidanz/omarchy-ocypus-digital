@@ -9,11 +9,17 @@ Guidance for AI coding agents working in this repository. Read `README.md`,
   bar widget (`BarWidget.qml`) and a Rust helper (`backend/`, binary `ocypusd`).
 - Standard install is `omarchy plugin add <git-url> --enable`; Omarchy clones
   and enables the repo without running build scripts. `bin/ocypusd` is a
-  committed stripped Linux x86_64 release binary built from `backend/`.
-- Rebuild `bin/ocypusd` with `./scripts/build-release.sh` after backend
-  changes. Bump the version in `backend/Cargo.toml` and `manifest.json` when
-  the helper changes; a new helper shuts down an older-version instance and
-  takes over its socket.
+  committed stripped Linux x86_64 release binary built from `backend/`, with
+  its checksum in `bin/ocypusd.sha256`.
+- The official binary is built and verified byte-for-byte in a pinned Arch
+  Linux container via `scripts/verify-release.sh` (see `docs/RELEASE.md`).
+  After backend changes, bump `backend/Cargo.toml` and `manifest.json`
+  versions, run `./scripts/verify-release.sh --update`, then run
+  `./scripts/verify-release.sh`, and commit `bin/ocypusd` with the checksum.
+  A new helper shuts down an older-version instance and takes over its socket.
+- `scripts/install.sh` is the plain-copy development path. It must never
+  replace or remove a git-managed `omarchy plugin add` checkout, and must
+  validate a staged replacement before switching folders.
 - Only the Ocypus iota A40 is supported: USB ID `1A2C:434D`, display interface
   usage page `0xFF01`, logical frame `07 FF FF <hundreds> <tens> <ones>` padded
   to the 64-byte HID report (report ID 7 + 63-byte payload).
@@ -48,7 +54,7 @@ Guidance for AI coding agents working in this repository. Read `README.md`,
 Run these before claiming a change is done:
 
 ```bash
-./scripts/build-release.sh
+./scripts/verify-release.sh
 cargo test --release --manifest-path backend/Cargo.toml
 python3 tests/test_ipc.py bin/ocypusd
 qmllint -I /usr/share/omarchy/shell BarWidget.qml
@@ -76,8 +82,9 @@ with `sudo` for the LCD output; document that step in README changes.
 - Protocol or sensor change: add or update Rust unit tests and
   `docs/DESIGN.md`; rebuild and commit `bin/ocypusd`.
 - Backend change: bump `backend/Cargo.toml` and `manifest.json` versions,
-  rebuild `bin/ocypusd` with `./scripts/build-release.sh`, and run
-  `tests/test_ipc.py bin/ocypusd`.
+  rebuild `bin/ocypusd` and `bin/ocypusd.sha256` with
+  `./scripts/verify-release.sh --update`, then run
+  `./scripts/verify-release.sh` and `tests/test_ipc.py bin/ocypusd`.
 - Settings, commands, shortcuts or behaviour change: update `README.md` and
   `i18n/en.json`.
 - UI change: update `preview.png` if the popup or bar widget visibly changed.

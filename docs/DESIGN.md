@@ -23,9 +23,10 @@ from the cooler (the protocol used is write-only), and multiple coolers.
 | `manifest.json` | JSON | Omarchy plugin manifest, id `danidanz.ocypus-digital`, one `bar-widget` kind. |
 | `BarWidget.qml` | QML | Thin client: `BarIconButton` + `KeyboardPanel`/`PanelKeyCatcher`. Spawns the helper, keeps a socket open, renders state, forwards commands, implements the bar panel contract (`open`/`close`/`opened`) and the keyboard cursor. |
 | `backend/` (`ocypusd`) | Rust | Sensor sampler, A40 HID sender, config store, Unix-socket server. |
-| `bin/ocypusd` | ELF | Prebuilt stripped Linux x86_64 release helper committed so `omarchy plugin add <git-url> --enable` works with no build step. |
+| `bin/ocypusd` | ELF | Prebuilt stripped Linux x86_64 release helper committed so `omarchy plugin add <git-url> --enable` works with no build step. Checksum in `bin/ocypusd.sha256`. |
 | `scripts/build-release.sh` | bash | Builds `backend/` in release mode with local paths remapped and writes stripped `bin/ocypusd`. |
-| `scripts/install.sh` | bash | From-source release build + plain-copy install into `~/.config/omarchy/plugins/<id>`, validation, upgrade/uninstall handling. |
+| `scripts/verify-release.sh` | bash | Rebuilds `bin/ocypusd` from source in a pinned Arch Linux container and compares it byte-for-byte with the committed binary; `--update` regenerates it. |
+| `scripts/install.sh` | bash | From-source release build + validated staged plain-copy install into `~/.config/omarchy/plugins/<id>`, preserving git-managed checkouts, upgrade/uninstall handling. |
 | `scripts/udev/70-ocypus-iota-a40.rules` | udev | `uaccess` on the A40's hidraw nodes. |
 
 Why a separate helper instead of pure QML? Quickshell/QML has no hidraw
@@ -43,8 +44,11 @@ Installation: Omarchy's `omarchy plugin add` clones the repo, validates
 `manifest.json`, copies it to `~/.config/omarchy/plugins/<id>` and enables it,
 but does not run build scripts. That is why the stripped prebuilt
 `bin/ocypusd` is committed alongside `backend/`; `scripts/install.sh` remains
-the from-source/development path. The udev rule is a separate one-time `sudo`
-step because the helper itself never runs as root.
+the from-source/development path and refuses to replace or remove a
+git-managed checkout. The udev rule is a separate one-time `sudo` step because
+the helper itself never runs as root. The committed helper has a pinned
+container build and byte-for-byte rebuild check in `scripts/verify-release.sh`;
+details are in `docs/RELEASE.md`.
 
 ## Data flow
 
@@ -266,7 +270,9 @@ are sanitised back to defaults on load.
   count, bounded per-client output queue with non-blocking sends, 2 s write
   deadline, 4096-byte command line cap, and socket shutdown on thread exit.
 - Install refuses to leave symlinks in the plugin folder (copies files), as
-  `omarchy plugin validate` requires.
+  `omarchy plugin validate` requires. `scripts/install.sh` validates a staged
+  replacement before switching folders and refuses to replace or remove a
+  git-managed plugin checkout.
 
 ## Verification (2026-12-20)
 

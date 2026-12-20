@@ -32,7 +32,19 @@ stop_helpers() {
   done
 }
 
+# Git-managed plugins installed with `omarchy plugin add` belong to Omarchy's
+# plugin manager. Never replace or remove them here.
+ensure_not_git_managed() {
+  if [ -d "$PLUGIN_DIR/.git" ]; then
+    echo "install.sh: $PLUGIN_DIR is a git-managed plugin; leaving it untouched." >&2
+    echo "install.sh: update it with: omarchy plugin update $PLUGIN_ID" >&2
+    echo "install.sh: or remove it first with: omarchy plugin remove $PLUGIN_ID" >&2
+    exit 1
+  fi
+}
+
 if [ "${1:-}" = "--uninstall" ]; then
+  ensure_not_git_managed
   # Stop the helper first so it does not get respawned mid-removal.
   stop_helpers
   rm -rf "$PLUGIN_DIR"
@@ -55,36 +67,58 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
+ensure_not_git_managed
 command -v cargo >/dev/null || { echo "install.sh: cargo is required to build ocypusd" >&2; exit 1; }
-
-if [ -d "$PLUGIN_DIR/.git" ]; then
-  echo "install.sh: note: replacing the git-managed plugin in $PLUGIN_DIR with a plain copy." >&2
-  echo "install.sh: standard updates use: omarchy plugin update danidanz.ocypus-digital" >&2
-fi
 
 echo "building ocypusd (release)..."
 cargo build --release --locked --manifest-path "$ROOT/backend/Cargo.toml"
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/i18n" "$TMP/bin" "$TMP/scripts/udev"
-cp "$ROOT/manifest.json" "$ROOT/BarWidget.qml" "$TMP/"
-cp "$ROOT"/i18n/*.json "$TMP/i18n/"
-cp "$ROOT/scripts/udev/70-ocypus-iota-a40.rules" "$TMP/scripts/udev/"
-cp "$ROOT/backend/target/release/$BIN_NAME" "$TMP/bin/$BIN_NAME"
-chmod 755 "$TMP/bin/$BIN_NAME"
+PARENT="$(dirname "$PLUGIN_DIR")"
+mkdir -p "$PARENT"
+STAGE="$(mktemp -d "$PARENT/.${PLUGIN_ID}.stage.XXXXXX")"
+BACKUP=""
+cleanup() {
+  if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then rm -rf "$STAGE"; fi
+  if [ -n "$BACKUP" ] && [ -d "$BACKUP" ] && [ ! -e "$PLUGIN_DIR" ]; then
+    mv "$BACKUP" "$PLUGIN_DIR" || true
+  fi
+}
+trap cleanup EXIT
 
-mkdir -p "$(dirname "$PLUGIN_DIR")"
-rm -rf "$PLUGIN_DIR"
-cp -r "$TMP" "$PLUGIN_DIR"
+mkdir -p "$STAGE/i18n" "$STAGE/bin" "$STAGE/scripts/udev"
+cp "$ROOT/manifest.json" "$ROOT/BarWidget.qml" "$STAGE/"
+cp "$ROOT"/i18n/*.json "$STAGE/i18n/"
+cp "$ROOT/scripts/udev/70-ocypus-iota-a40.rules" "$STAGE/scripts/udev/"
+cp "$ROOT/backend/target/release/$BIN_NAME" "$STAGE/bin/$BIN_NAME"
+chmod 755 "$STAGE/bin/$BIN_NAME"
 
+# Validate the complete replacement while the current installation is still
+# untouched, then switch folders only after validation succeeds.
 if command -v omarchy >/dev/null && [ -x "$(command -v omarchy)" ]; then
-  omarchy plugin validate "$PLUGIN_DIR" || { echo "install.sh: plugin validation failed" >&2; exit 1; }
+  omarchy plugin validate "$STAGE" || { echo "install.sh: plugin validation failed; leaving $PLUGIN_DIR unchanged" >&2; exit 1; }
 fi
 
 # Stop a helper left over from a previous install so the reloaded widget
 # starts the freshly built binary (it respawns within a second).
 stop_helpers
+
+if [ -e "$PLUGIN_DIR" ] || [ -L "$PLUGIN_DIR" ]; then
+  BACKUP="$PARENT/.${PLUGIN_ID}.bak.$(date +%s).$$"
+  mv "$PLUGIN_DIR" "$BACKUP"
+fi
+if ! mv "$STAGE" "$PLUGIN_DIR"; then
+  echo "install.sh: could not move the new plugin into $PLUGIN_DIR; restoring the previous copy" >&2
+  if [ -n "$BACKUP" ] && [ -d "$BACKUP" ]; then
+    mv "$BACKUP" "$PLUGIN_DIR" || true
+    BACKUP=""
+  fi
+  exit 1
+fi
+STAGE=""
+if [ -n "$BACKUP" ]; then
+  rm -rf "$BACKUP"
+  BACKUP=""
+fi
 
 echo "installed plugin : $PLUGIN_DIR"
 if [ -d "$HOME/.config/omarchy" ] && command -v omarchy >/dev/null; then

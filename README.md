@@ -112,12 +112,14 @@ from-source installer:
 ./scripts/install.sh
 ```
 
-It builds `ocypusd` in release mode (requires Rust/cargo), copies the plugin
-files and binary to `~/.config/omarchy/plugins/danidanz.ocypus-digital/` as a
-plain folder, validates the manifest, and stops any helper from an older
-install. It never uses `sudo`. This is not a git-managed plugin, so use
-`omarchy plugin add` for normal installation and `omarchy plugin update` for
-updates. Enable the widget on the bar after a plain-copy install with:
+It builds `ocypusd` in release mode (requires Rust/cargo), stages the plugin
+files and binary next to `~/.config/omarchy/plugins/danidanz.ocypus-digital/` as a
+plain folder, validates the staged copy first, and stops any helper from an
+older install only after validation passes. It refuses to replace or remove a
+git-managed checkout installed with `omarchy plugin add`. It never uses
+`sudo`. This is not a git-managed plugin, so use `omarchy plugin add` for
+normal installation and `omarchy plugin update` for updates. Enable the widget
+on the bar after a plain-copy install with:
 
 ```bash
 omarchy plugin enable danidanz.ocypus-digital --section right
@@ -255,12 +257,16 @@ good frames: `07ffff000301` (31 °C), `07ffff000807` (87 °F), `07ffff000000`
 ## Development
 
 ```bash
-./scripts/build-release.sh                               # rebuild bin/ocypusd
+./scripts/build-release.sh                               # native dev build of bin/ocypusd
+./scripts/verify-release.sh                              # pinned-container binary verification
 cargo test --release --manifest-path backend/Cargo.toml  # frame + parser unit tests
 python3 tests/test_ipc.py bin/ocypusd                    # daemon socket integration test
 omarchy plugin validate .
 omarchy agent look plugin . --out /tmp/ocypus.png
 ```
+
+The committed `bin/ocypusd` build environment, checksum, and verification
+steps are documented in [docs/RELEASE.md](docs/RELEASE.md).
 
 `tests/test_ipc.py` runs the release binary with throwaway `XDG_CONFIG_HOME`
 and `XDG_RUNTIME_DIR` directories and never touches real settings.
@@ -272,16 +278,19 @@ manifest.json              Omarchy plugin manifest (id danidanz.ocypus-digital)
 BarWidget.qml              bar button + KeyboardPanel, thin socket client
 i18n/en.json               translatable strings
 bin/ocypusd                prebuilt stripped x86_64 helper (used by omarchy plugin add)
+bin/ocypusd.sha256         checksum of the committed helper
 backend/                   Rust crate `ocypusd`
   src/main.rs              daemon loop, socket server, commands, signal handling
   src/sensors.rs           /proc + /sys + nvidia-smi sensor collection
   src/hid.rs               A40 discovery, frame encoding, reconnect
   src/config.rs            config.json load/save and XDG paths
-scripts/build-release.sh   rebuild + strip bin/ocypusd from backend/
-scripts/install.sh         from-source build + plain-copy install into ~/.config/omarchy/plugins
+scripts/build-release.sh   native rebuild + strip of bin/ocypusd from backend/
+scripts/verify-release.sh  pinned-container rebuild + byte-for-byte verification
+scripts/install.sh         from-source build + validated staged plain-copy install
 scripts/udev/              udev rule for the cooler's hidraw node
 tests/test_ipc.py          end-to-end socket protocol test
 docs/DESIGN.md             protocol, IPC schema, design decisions
+docs/RELEASE.md            helper build environment, checksum and verification steps
 CONTRIBUTING.md            how to report bugs, test and contribute
 ```
 
@@ -300,8 +309,9 @@ omarchy plugin remove danidanz.ocypus-digital
 That disables the plugin, removes the widget from the bar layout and deletes
 `~/.config/omarchy/plugins/danidanz.ocypus-digital`. For a plain copy made with
 `./scripts/install.sh`, use `./scripts/install.sh --uninstall` instead; it
-stops the helper, deletes the folder and removes the widget from the bar layout
-in `~/.config/omarchy/shell.json`. The helper exits after the widget
+stops the helper, deletes the plain folder and removes the widget from the bar
+layout in `~/.config/omarchy/shell.json` (it refuses to remove a git-managed
+checkout). The helper exits after the widget
 disconnects; `pkill -x ocypusd` stops it immediately if needed. Optional
 leftovers:
 
