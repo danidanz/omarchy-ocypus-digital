@@ -17,14 +17,25 @@ use sensors::{Collector, CpuInfo, DiskInfo, GpuInfo, MemoryInfo, SensorItem, Sna
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Hard limits on the local IPC server. They keep a misbehaving local client
+/// from tying up daemon threads, growing memory without bound, or blocking the
+/// once-per-second sensor and cooler-display loop.
+const MAX_CLIENTS: usize = 16;
+const MAX_LINE_BYTES: usize = 4096;
+const CLIENT_QUEUE_LINES: usize = 16;
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -123,7 +134,63 @@ fn build_state(shared: &Shared) -> StateMsg {
     }
 }
 
-fn broadcast(clients: &Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>, shared: &Arc<Mutex<Shared>>) {
+#[derive(Clone)]
+struct ClientHandle {
+    tx: SyncSender<String>,
+    stream: Arc<UnixStream>,
+}
+
+fn drop_client(clients: &Arc<Mutex<HashMap<u64, ClientHandle>>>, id: u64) {
+    let handle = clients.lock().unwrap().remove(&id);
+    if let Some(handle) = handle {
+        let _ = handle.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Result of reading one newline-terminated command with a hard byte cap.
+enum LineRead {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one line without ever buffering more than `max` bytes. Lines that
+/// exceed the cap return `TooLong` immediately instead of growing memory; the
+/// daemon then closes that connection.
+fn read_line_bounded<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max: usize) -> std::io::Result<LineRead> {
+    out.clear();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if out.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(LineRead::Line(String::from_utf8_lossy(out).into_owned()));
+        }
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos, true),
+            None => (available.len(), false),
+        };
+        if out.len() + chunk_len > max {
+            reader.consume(chunk_len + usize::from(found_newline));
+            return Ok(LineRead::TooLong);
+        }
+        out.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len + usize::from(found_newline));
+        if found_newline {
+            while out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(LineRead::Line(String::from_utf8_lossy(out).into_owned()));
+        }
+    }
+}
+
+fn broadcast(clients: &Arc<Mutex<HashMap<u64, ClientHandle>>>, shared: &Arc<Mutex<Shared>>) {
     let line = {
         let guard = shared.lock().unwrap();
         match serde_json::to_string(&build_state(&guard)) {
@@ -132,33 +199,46 @@ fn broadcast(clients: &Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>, shared: &
         }
     };
     let mut guard = clients.lock().unwrap();
-    let mut dead = Vec::new();
-    for (id, tx) in guard.iter() {
-        if tx.send(line.clone()).is_err() {
-            dead.push(*id);
+    let mut dead: Vec<Arc<UnixStream>> = Vec::new();
+    // try_send never blocks: a client whose bounded queue is full is treated
+    // as stalled and dropped rather than slowing the main loop.
+    guard.retain(|_, client| match client.tx.try_send(line.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            dead.push(Arc::clone(&client.stream));
+            false
         }
-    }
-    for id in dead {
-        guard.remove(&id);
+    });
+    drop(guard);
+    for stream in dead {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 
-fn send_direct(tx: &mpsc::Sender<String>, value: serde_json::Value) {
-    if let Ok(line) = serde_json::to_string(&value) {
-        let _ = tx.send(line + "\n");
+fn send_direct(client: &ClientHandle, value: serde_json::Value) -> bool {
+    match serde_json::to_string(&value) {
+        Ok(line) => client.tx.try_send(line + "\n").is_ok(),
+        Err(_) => true,
+    }
+}
+
+fn reply(client: &ClientHandle, value: serde_json::Value) {
+    if !send_direct(client, value) {
+        // Queue full or writer gone: tear the connection down.
+        let _ = client.stream.shutdown(Shutdown::Both);
     }
 }
 
 fn handle_command(
     line: &str,
-    tx: &mpsc::Sender<String>,
+    client: &ClientHandle,
     shared: &Arc<Mutex<Shared>>,
-    clients: &Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientHandle>>>,
 ) {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(err) => {
-            send_direct(tx, serde_json::json!({"type": "error", "message": format!("invalid json: {}", err)}));
+            reply(client, serde_json::json!({"type": "error", "message": format!("invalid json: {}", err)}));
             return;
         }
     };
@@ -170,7 +250,7 @@ fn handle_command(
         match cmd {
             "get" => {}
             "ping" => {
-                send_direct(tx, serde_json::json!({"type": "pong", "version": VERSION}));
+                reply(client, serde_json::json!({"type": "pong", "version": VERSION}));
                 return;
             }
             "set_unit" => {
@@ -246,14 +326,16 @@ fn handle_command(
             }
         }
         if let Some(err) = &reply_error {
-            send_direct(tx, serde_json::json!({"type": "error", "message": err}));
+            reply(client, serde_json::json!({"type": "error", "message": err}));
         }
         if cmd == "get" || changed || reply_error.is_none() {
             // Reply directly to this client as well as broadcasting, so even a
             // single connection gets immediate feedback.
             if cmd == "get" {
                 if let Ok(json) = serde_json::to_string(&build_state(&shared)) {
-                    let _ = tx.send(json + "\n");
+                    if client.tx.try_send(json + "\n").is_err() {
+                        let _ = client.stream.shutdown(Shutdown::Both);
+                    }
                 }
             }
         }
@@ -283,6 +365,8 @@ fn run_daemon() -> Result<(), String> {
         let _ = fs::remove_file(&socket);
     }
     let listener = UnixListener::bind(&socket).map_err(|e| format!("bind {}: {}", socket.display(), e))?;
+    // Only the owning user may connect, even if the runtime directory is loose.
+    let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
     let paths = DaemonPaths {
         socket: socket.clone(),
         config_file: config::config_path(),
@@ -306,7 +390,7 @@ fn run_daemon() -> Result<(), String> {
         snapshot,
         cooler: a40.info(),
     }));
-    let clients: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let clients: Arc<Mutex<HashMap<u64, ClientHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
 
     // Accept loop.
@@ -323,49 +407,102 @@ fn run_daemon() -> Result<(), String> {
                         continue;
                     }
                 };
+                // Cap concurrent clients before allocating any threads or
+                // queues. Excess connections are dropped without blocking the
+                // accept loop.
+                if clients.lock().unwrap().len() >= MAX_CLIENTS {
+                    drop(stream);
+                    continue;
+                }
+                if stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)).is_err() {
+                    continue;
+                }
+                let stream = Arc::new(stream);
                 let id = next_id.fetch_add(1, Ordering::Relaxed);
-                let (tx, rx) = mpsc::channel::<String>();
+                let (tx, rx) = mpsc::sync_channel::<String>(CLIENT_QUEUE_LINES);
+                let client = ClientHandle {
+                    tx,
+                    stream: Arc::clone(&stream),
+                };
                 {
                     let mut guard = clients.lock().unwrap();
-                    guard.insert(id, tx.clone());
-                }
-                let writer_stream = match stream.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        clients.lock().unwrap().remove(&id);
+                    if guard.len() >= MAX_CLIENTS {
                         continue;
                     }
-                };
-                let writer_clients = Arc::clone(&clients);
-                thread::spawn(move || {
-                    let mut writer = writer_stream;
-                    for line in rx {
-                        if writer.write_all(line.as_bytes()).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = writer_clients.lock().unwrap().remove(&id);
-                });
-                // Send the current state immediately on connect.
-                {
-                    let guard = shared.lock().unwrap();
-                    if let Ok(json) = serde_json::to_string(&build_state(&guard)) {
-                        let _ = tx.send(json + "\n");
-                    }
+                    guard.insert(id, client.clone());
                 }
-                let shared = Arc::clone(&shared);
-                let clients = Arc::clone(&clients);
-                thread::spawn(move || {
-                    let reader = BufReader::new(stream);
-                    for line in reader.lines() {
-                        match line {
-                            Ok(l) if !l.trim().is_empty() => handle_command(&l, &tx, &shared, &clients),
-                            Ok(_) => {}
-                            Err(_) => break,
+
+                // Writer thread: bounded queue, write deadline, and shutdown on
+                // exit so the reader thread wakes up and the slot is released.
+                let writer_stream = Arc::clone(&stream);
+                let writer_clients = Arc::clone(&clients);
+                let writer = thread::Builder::new()
+                    .name(format!("client-{}-tx", id))
+                    .spawn(move || {
+                        while let Ok(line) = rx.recv() {
+                            if writer_stream.as_ref().write_all(line.as_bytes()).is_err() {
+                                break;
+                            }
                         }
+                        let _ = writer_stream.shutdown(Shutdown::Both);
+                        drop_client(&writer_clients, id);
+                    });
+                if writer.is_err() {
+                    drop_client(&clients, id);
+                    continue;
+                }
+
+                // Send the current state immediately on connect.
+                let initial_ok = {
+                    let guard = shared.lock().unwrap();
+                    match serde_json::to_string(&build_state(&guard)) {
+                        Ok(json) => client.tx.try_send(json + "\n").is_ok(),
+                        Err(_) => true,
                     }
-                    clients.lock().unwrap().remove(&id);
-                });
+                };
+                if !initial_ok {
+                    drop_client(&clients, id);
+                    continue;
+                }
+
+                // Reader thread: hard cap on line length, cleanup on exit.
+                let reader_stream = Arc::clone(&stream);
+                let reader_clients = Arc::clone(&clients);
+                let reader_shared = Arc::clone(&shared);
+                let reader_client = client.clone();
+                let reader = thread::Builder::new()
+                    .name(format!("client-{}-rx", id))
+                    .spawn(move || {
+                        let mut reader = BufReader::new(reader_stream.as_ref());
+                        let mut buf = Vec::new();
+                        loop {
+                            match read_line_bounded(&mut reader, &mut buf, MAX_LINE_BYTES) {
+                                Ok(LineRead::Line(line)) => {
+                                    if !line.trim().is_empty() {
+                                        handle_command(
+                                            &line,
+                                            &reader_client,
+                                            &reader_shared,
+                                            &reader_clients,
+                                        );
+                                    }
+                                }
+                                Ok(LineRead::TooLong) => {
+                                    eprintln!(
+                                        "[ocypusd] closing client {}: command line exceeds {} bytes",
+                                        id, MAX_LINE_BYTES
+                                    );
+                                    break;
+                                }
+                                Ok(LineRead::Eof) | Err(_) => break,
+                            }
+                        }
+                        let _ = reader_stream.shutdown(Shutdown::Both);
+                        drop_client(&reader_clients, id);
+                    });
+                if reader.is_err() {
+                    drop_client(&clients, id);
+                }
             }
         });
     }
@@ -463,4 +600,67 @@ fn main() {
 #[allow(dead_code)]
 fn app_dir_name() -> &'static str {
     APP_DIR_NAME
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn read_all(input: &[u8], max: usize) -> (Vec<String>, usize) {
+        let mut reader = BufReader::new(Cursor::new(input));
+        let mut buf = Vec::new();
+        let mut lines = Vec::new();
+        let mut too_long = 0;
+        loop {
+            match read_line_bounded(&mut reader, &mut buf, max).unwrap() {
+                LineRead::Line(line) => lines.push(line),
+                LineRead::TooLong => too_long += 1,
+                LineRead::Eof => break,
+            }
+        }
+        (lines, too_long)
+    }
+
+    #[test]
+    fn bounded_reader_splits_lines_and_strips_cr() {
+        let (lines, too_long) = read_all(b"{\"cmd\":\"ping\"}\r\n\n{\"cmd\":\"get\"}", 64);
+        assert_eq!(
+            lines,
+            vec![
+                "{\"cmd\":\"ping\"}".to_string(),
+                String::new(),
+                "{\"cmd\":\"get\"}".to_string(),
+            ]
+        );
+        assert_eq!(too_long, 0);
+    }
+
+    #[test]
+    fn bounded_reader_accepts_line_at_exact_limit() {
+        let mut input = vec![b'x'; 16];
+        input.push(b'\n');
+        let (lines, too_long) = read_all(&input, 16);
+        assert_eq!(too_long, 0);
+        assert_eq!(lines, vec!["x".repeat(16)]);
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversized_line_without_losing_next_line() {
+        let mut input = vec![b'a'; 32];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"cmd\":\"ping\"}\n");
+        let (lines, too_long) = read_all(&input, 16);
+        assert_eq!(too_long, 1);
+        assert_eq!(lines, vec!["{\"cmd\":\"ping\"}".to_string()]);
+    }
+
+    #[test]
+    fn bounded_reader_rejects_endless_line() {
+        // A client that never sends a newline must hit the cap, not grow memory.
+        let input = vec![b'a'; 10_000];
+        let (lines, too_long) = read_all(&input, 16);
+        assert!(lines.is_empty());
+        assert!(too_long > 0);
+    }
 }

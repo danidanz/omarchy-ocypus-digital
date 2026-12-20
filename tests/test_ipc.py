@@ -15,6 +15,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,114 @@ def main():
         second = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=10)
         assert second.returncode == 0 and "already serving" in second.stderr, (second.returncode, second.stderr)
         print("single instance ok")
+
+        # --- hardening: a misbehaving local client must not stall the daemon ---
+        mode = stat.S_IMODE(os.stat(sock_path).st_mode)
+        assert mode == 0o600, f"socket mode {oct(mode)}"
+        print("socket mode 0600 ok")
+
+        # 1) Oversized command line: daemon closes the connection promptly.
+        raw = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        raw.settimeout(3)
+        raw.connect(str(sock_path))
+        raw.recv(65536)  # initial state
+        try:
+            raw.sendall(b'{"cmd":"get","pad":"' + b"a" * 100_000 + b'"}\n')
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+        closed = False
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            try:
+                chunk = raw.recv(65536)
+            except socket.timeout:
+                break
+            except ConnectionResetError:
+                closed = True
+                break
+            if not chunk:
+                closed = True
+                break
+        raw.close()
+        assert closed, "daemon kept an oversized command line open"
+        t_prev = msg["timestamp_ms"]
+        msg = client.wait_state(lambda m: m["timestamp_ms"] > t_prev, "state after oversized line", limit=6)
+        print("oversized line closed ok, healthy stream continues")
+
+        # 2) Slow reader: tiny receive buffer, never read, flood commands. The
+        # daemon caps the output queue and drops the stalled client.
+        slow = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        slow.settimeout(2)
+        slow.connect(str(sock_path))
+        try:
+            slow.sendall(b'{"cmd":"get"}\n' * 5000)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+        t_prev = msg["timestamp_ms"]
+        msg = client.wait_state(lambda m: m["timestamp_ms"] > t_prev, "state while slow client stalls", limit=6)
+        slow_closed = False
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            try:
+                chunk = slow.recv(65536)
+            except socket.timeout:
+                break
+            except ConnectionResetError:
+                slow_closed = True
+                break
+            if not chunk:
+                slow_closed = True
+                break
+        slow.close()
+        assert slow_closed, "daemon kept a non-reading client with a full queue"
+        print("slow reader bounded and dropped ok, healthy stream continues")
+
+        # 3) Connection cap: fill the remaining slots, then confirm the next
+        # connection is closed immediately and slots free up after cleanup.
+        extras = []
+        accepted = 0
+        rejected = False
+        for _ in range(40):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2)
+            s.connect(str(sock_path))
+            try:
+                data = s.recv(1)
+            except socket.timeout:
+                data = b"?"
+            if data:
+                accepted += 1
+                extras.append(s)
+            else:
+                s.close()
+                rejected = True
+                break
+        assert rejected, "daemon accepted more than MAX_CLIENTS connections"
+        assert accepted == 15, f"expected 15 extra clients (16 incl. widget), got {accepted}"
+        for s in extras:
+            s.close()
+
+        probe = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(2)
+            try:
+                s.connect(str(sock_path))
+                line = s.recv(4096)
+                if line.startswith(b"{"):
+                    probe = s
+                    break
+            except OSError:
+                pass
+            s.close()
+            time.sleep(0.05)
+        assert probe is not None, "daemon did not release connection slots after clients closed"
+        probe.close()
+        t_prev = msg["timestamp_ms"]
+        msg = client.wait_state(lambda m: m["timestamp_ms"] > t_prev, "state after connection cap", limit=6)
+        print("connection cap ok:", accepted, "extra accepted, next rejected, slots released")
 
         client.close()
         proc.send_signal(signal.SIGTERM)

@@ -164,6 +164,15 @@ Unknown commands or values answer `{"type":"error","message":"..."}` to the
 requesting client only; the connection stays open. Malformed JSON does the
 same. Config is written atomically (`config.json.tmp` then rename).
 
+Resource limits: the socket node is created mode `0600`, and at most 16
+clients are served at once (excess connections are closed immediately). Each
+client gets a bounded 16-line outgoing queue with non-blocking sends; a client
+whose queue is full, or whose write stalls for 2 seconds, is disconnected so
+it cannot slow the 1 Hz sensor and cooler loop. Command lines are capped at
+4096 bytes, and an overlong line closes that connection. When either the
+reader or writer thread exits it shuts the socket down, waking the other
+thread so the client slot and threads are reclaimed promptly.
+
 Lifecycle:
 
 - **Single instance**: on start, if the socket accepts a connection, the new
@@ -233,8 +242,11 @@ are sanitised back to defaults on load.
   as a single program with no arguments.
 - `/proc` and `/sys` reads and `nvidia-smi` output are parsed defensively;
   missing files or fields become `null`/`None` rather than errors.
-- The socket lives in the user's runtime directory, created with the user's
-  umask. Commands only change the unit, target and sensor override.
+- The socket lives in the user's runtime directory and is explicitly mode
+  `0600`. Commands only change the unit, target and sensor override.
+- The IPC server is hardened against a misbehaving local client: capped client
+  count, bounded per-client output queue with non-blocking sends, 2 s write
+  deadline, 4096-byte command line cap, and socket shutdown on thread exit.
 - Install refuses to leave symlinks in the plugin folder (copies files), as
   `omarchy plugin validate` requires.
 
@@ -242,8 +254,8 @@ are sanitised back to defaults on load.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --release` | 6 tests pass: vendor frame vectors, floor/clamp, BCD split, CPU load maths, rounding, nvidia-smi parsing. |
-| `python3 tests/test_ipc.py` | Passes: first snapshot, ping, set_unit/target persistence, toggles, sensor override, error replies, 1 Hz stream, single instance, clean SIGTERM with socket removal. |
+| `cargo test --release` | 12 tests pass: vendor frame vectors, floor/clamp, BCD split, CPU load maths, rounding, nvidia-smi parsing, and bounded command-line reader limits. |
+| `python3 tests/test_ipc.py` | Passes: first snapshot, ping, set_unit/target persistence, toggles, sensor override, error replies, 1 Hz stream, single instance, socket mode `0600`, oversized line closed, slow reader dropped, client cap enforced with slots released, clean SIGTERM with socket removal. |
 | `ocypusd --once` on the development laptop (AMD iGPU, no cooler) | CPU `Tctl` 63.1 °C, GPU `edge` 63.0 °C, memory 42 %, NVMe 48.9 °C; `cooler.connected=false`. |
 | Live Omarchy shell on the development laptop | `omarchy plugin validate` passes; widget placed on the right bar section, shows the live temperature; popup opens with hero reading, CPU/GPU and °C/°F buttons, stats, footer. Buttons tested by mouse: °C to °F and CPU to GPU updated state, LCD value (147 °F / 149 °F) and `config.json`. Killing `ocypusd` with `kill -9` made the widget respawn it and resume readings within 4 s. Reinstall replaced the running helper with the new binary. Uninstall (against a copied test folder) removed the plugin folder and its bar layout entry, leaving `shell.json` otherwise unchanged. |
 | Real iota A40 on a second desktop (Ryzen + RTX 4060) | Helper discovered the display hidraw node (`usagePage=65281`) as an unprivileged user; daemon wrote frames at 1 Hz. 30.8 °C CPU → `07ffff000300`; switched to °F → 30.6 °C = 87 °F → `07ffff000807` (matches the vendor-validated vector). GPU target read 38.2 °C from `nvidia-smi` on the RTX 4060. The test binary ran from a temporary directory and was removed afterwards. The finished plugin was then installed on that machine, placed in the right bar section and verified live: daemon attached to the A40's hidraw node, 31–32 °C → `07ffff000301`/`07ffff000302`, 32.3 °C → 90 °F `07ffff000900`, GPU 38.2 °C → 100 °F `07ffff010000`; bar screenshots showed `31°C` and `100°F` mirroring the LCD. Settings reset to CPU / °C afterwards. |

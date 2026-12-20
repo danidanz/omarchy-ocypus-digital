@@ -181,7 +181,9 @@ Unit and target are persisted by the helper in
 - `ocypusd` samples sensors once per second, sends the display frame, and
   broadcasts a `{"type":"state",...}` line to every connected socket client.
   It also accepts small JSON commands (`get`, `ping`, `set_unit`,
-  `set_target`, `set_sensor`, `toggle_unit`, `toggle_target`).
+  `set_target`, `set_sensor`, `toggle_unit`, `toggle_target`). Connections are
+  bounded (16 clients max, 4096-byte command lines, 16-line outgoing queue,
+  2 s write deadline), so a stuck local client cannot stall the sensor loop.
 - The widget starts the helper on load, watches the connection health every
   500 ms, rebuilds the socket when the stream stalls, and re-spawns the helper
   if it exits.
