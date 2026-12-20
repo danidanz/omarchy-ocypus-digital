@@ -36,6 +36,10 @@ BarWidget {
   property real nowTick: 0
   property string daemonMessage: ""
   property bool popupOpen: false
+  // Set by the bar while switching popouts; KeyboardPanel reads it off its owner.
+  property bool popoutSwitchClosing: false
+  // Keyboard cursor across the four switch buttons: 0 CPU, 1 GPU, 2 °C, 3 °F.
+  property int cursorIndex: 0
 
   readonly property string socketPath: {
     var runtime = Quickshell.env("XDG_RUNTIME_DIR")
@@ -123,8 +127,62 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
+  // ---- popup lifecycle and keyboard model ---------------------------------
+  // open/close/opened are what Omarchy's shell summon/toggle hotkey routing
+  // looks for on a bar-widget root (omarchy-shell shell toggle <id>).
+  readonly property bool opened: root.popupOpen
+
+  function open() {
+    root.popupOpen = true
+  }
+
   function close() {
     root.popupOpen = false
+  }
+
+  function toggle() {
+    if (root.popupOpen) root.close()
+    else root.open()
+  }
+
+  function closeForPopoutSwitch() {
+    root.popoutSwitchClosing = true
+    root.close()
+    Qt.callLater(function() { root.popoutSwitchClosing = false })
+  }
+
+  onPopupOpenChanged: {
+    if (root.popupOpen) root.syncCursorToSelection()
+  }
+
+  // Land the keyboard cursor on the active choice every time the popup opens.
+  function syncCursorToSelection() {
+    root.cursorIndex = (root.target === "gpu" ? 1 : 0) + (root.unit === "fahrenheit" ? 2 : 0)
+  }
+
+  function moveCursorH(delta) {
+    root.cursorIndex = Math.max(0, Math.min(3, root.cursorIndex + delta))
+  }
+
+  function moveCursorTab(direction) {
+    root.cursorIndex = (root.cursorIndex + direction + 4) % 4
+  }
+
+  function applyCursor() {
+    switch (root.cursorIndex) {
+    case 0:
+      if (root.target !== "cpu") root.sendCommand({ "cmd": "set_target", "value": "cpu" })
+      break
+    case 1:
+      if (root.target !== "gpu") root.sendCommand({ "cmd": "set_target", "value": "gpu" })
+      break
+    case 2:
+      if (root.unit !== "celsius") root.sendCommand({ "cmd": "set_unit", "value": "celsius" })
+      break
+    case 3:
+      if (root.unit !== "fahrenheit") root.sendCommand({ "cmd": "set_unit", "value": "fahrenheit" })
+      break
+    }
   }
 
   function sendCommand(command) {
@@ -271,306 +329,353 @@ BarWidget {
       } else if (mouseButton === Qt.MiddleButton) {
         root.sendCommand({ "cmd": "toggle_target" })
       } else {
-        root.popupOpen = !root.popupOpen
+        root.toggle()
       }
     }
   }
 
-  PopupCard {
+  // KeyboardPanel (instead of PopupCard) is the kit's keyboard-capable card:
+  // it takes keyboard focus while open, closes on Esc and outside clicks, and
+  // hands the loaded PanelKeyCatcher the first look at every key.
+  KeyboardPanel {
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
+    centerOnBar: false
+    focusTarget: popup.loadedContent
     contentWidth: popup.fittedContentWidth(Style.space(330))
-    contentHeight: popup.fittedContentHeight(column.implicitHeight)
+    contentHeight: popup.fittedContentHeight(popup.loadedContentHeight)
 
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(10)
+    content: PanelKeyCatcher {
+      id: keyCatcher
+      implicitHeight: column.implicitHeight
+      onMoveRequested: function(dx, dy) {
+        if (dx !== 0) root.moveCursorH(dx)
+        else if (dy !== 0) root.moveCursorH(dy)
+      }
+      onActivateRequested: root.applyCursor()
+      onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.moveCursorTab(direction) }
+      onTextKey: function(text, modifiers) {
+        var idx = "1234".indexOf(text)
+        if (idx >= 0) {
+          root.cursorIndex = idx
+          root.applyCursor()
+        }
+      }
 
-      // Header: name + connection state
-      Item {
+      Column {
+        id: column
         width: parent.width
-        height: headerRow.implicitHeight
+        spacing: Style.space(10)
 
-        Row {
-          id: headerRow
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(7)
+        // Header: name + connection state
+        Item {
+          width: parent.width
+          height: headerRow.implicitHeight
 
-          Text {
-            textFormat: Text.PlainText
-            text: "󰔏"
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.iconLarge
+          Row {
+            id: headerRow
+            anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(7)
+
+            Text {
+              textFormat: Text.PlainText
+              text: "󰔏"
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.iconLarge
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("title")
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+              anchors.verticalCenter: parent.verticalCenter
+            }
           }
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("title")
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.subtitle
-            font.bold: true
+
+          Row {
+            anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+
+            Rectangle {
+              width: Style.space(7)
+              height: width
+              radius: width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              color: root.coolerConnected ? root.accentInk : root.mutedInk
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: !root.state
+                ? strings.t("status.starting")
+                : (root.coolerConnected ? strings.t("status.connected") : strings.t("status.noCooler"))
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              anchors.verticalCenter: parent.verticalCenter
+            }
           }
         }
 
+        // Hero reading
         Row {
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width
+          spacing: Style.space(12)
+
+          Text {
+            id: heroTemp
+            textFormat: Text.PlainText
+            text: root.state && root.targetTempC !== null
+              ? root.formatTemp(root.targetTempC, root.unit) + "°"
+              : "--"
+            color: root.ink
+            font.family: Style.font.family
+            font.pixelSize: Math.round(Style.font.display * 1.9)
+            font.bold: true
+            anchors.verticalCenter: parent.verticalCenter
+          }
+
+          Column {
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+            width: parent.width - heroTemp.width - Style.space(12)
+
+            Text {
+              textFormat: Text.PlainText
+              text: (root.target === "gpu" ? strings.t("hero.gpu") : strings.t("hero.cpu"))
+                + " · " + (root.unit === "fahrenheit" ? strings.t("label.fahrenheit") : strings.t("label.celsius"))
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.state && root.activeSensor !== "" ? root.activeSensor : strings.t("hero.noReading")
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
+              width: parent.width
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.state
+                ? (root.target === "gpu"
+                    ? strings.t("hero.cpu") + " " + root.tempWithUnit(root.cpuTempC, root.unit)
+                    : strings.t("hero.gpu") + " " + root.tempWithUnit(root.gpuTempC, root.unit))
+                : ""
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+        }
+
+        // Target and unit switches
+        Row {
+          width: parent.width
+          spacing: Style.space(12)
+
+          ButtonGroup {
+            id: targetGroup
+            options: [
+              { "value": "cpu", "label": strings.t("label.cpu") },
+              { "value": "gpu", "label": strings.t("label.gpu") }
+            ]
+            value: root.target
+            foreground: root.ink
+            accent: root.accentInk
+            cursorIndex: root.popupOpen && root.cursorIndex <= 1 ? root.cursorIndex : -1
+            onHovered: function(index, isHovered) {
+              if (isHovered) root.cursorIndex = index
+            }
+            onChanged: function(v) {
+              root.cursorIndex = v === "gpu" ? 1 : 0
+              root.sendCommand({ "cmd": "set_target", "value": v })
+            }
+          }
+
+          ButtonGroup {
+            id: unitGroup
+            options: [
+              { "value": "celsius", "label": strings.t("label.celsius") },
+              { "value": "fahrenheit", "label": strings.t("label.fahrenheit") }
+            ]
+            value: root.unit
+            foreground: root.ink
+            accent: root.accentInk
+            cursorIndex: root.popupOpen && root.cursorIndex >= 2 ? root.cursorIndex - 2 : -1
+            onHovered: function(index, isHovered) {
+              if (isHovered) root.cursorIndex = 2 + index
+            }
+            onChanged: function(v) {
+              root.cursorIndex = v === "fahrenheit" ? 3 : 2
+              root.sendCommand({ "cmd": "set_unit", "value": v })
+            }
+          }
+        }
+
+        PanelSeparator {
+          foreground: root.ink
+        }
+
+        // Live system snapshot
+        Row {
+          width: parent.width
           spacing: Style.space(6)
 
-          Rectangle {
-            width: Style.space(7)
-            height: width
-            radius: width / 2
-            anchors.verticalCenter: parent.verticalCenter
-            color: root.coolerConnected ? root.accentInk : root.mutedInk
+          Column {
+            width: (parent.width - Style.space(18)) / 4
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("stats.cpuLoad")
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.cpu ? root.formatDecimal(root.cpu.load_pct, 0) + "%" : "--"
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
           }
-          Text {
-            textFormat: Text.PlainText
-            text: !root.state
-              ? strings.t("status.starting")
-              : (root.coolerConnected ? strings.t("status.connected") : strings.t("status.noCooler"))
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            anchors.verticalCenter: parent.verticalCenter
+
+          Column {
+            width: (parent.width - Style.space(18)) / 4
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("stats.gpuLoad")
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.gpu && root.gpu.load_pct !== null && root.gpu.load_pct !== undefined
+                ? root.formatPercent(root.gpu.load_pct)
+                : "--"
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+          }
+
+          Column {
+            width: (parent.width - Style.space(18)) / 4
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("stats.memory")
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.memory ? root.formatDecimal(root.memory.used_pct, 0) + "%" : "--"
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
+          }
+
+          Column {
+            width: (parent.width - Style.space(18)) / 4
+            spacing: Style.space(2)
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("stats.disk")
+              color: root.mutedInk
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+            Text {
+              textFormat: Text.PlainText
+              text: root.disks.length > 0 && root.disks[0].temp_c !== null && root.disks[0].temp_c !== undefined
+                ? root.formatTemp(root.disks[0].temp_c, root.unit) + "°" + (root.unit === "fahrenheit" ? "F" : "C")
+                : "--"
+              color: root.ink
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              font.bold: true
+            }
           }
         }
-      }
 
-      // Hero reading
-      Row {
-        width: parent.width
-        spacing: Style.space(12)
-
-        Text {
-          id: heroTemp
-          textFormat: Text.PlainText
-          text: root.state && root.targetTempC !== null
-            ? root.formatTemp(root.targetTempC, root.unit) + "°"
-            : "--"
-          color: root.ink
-          font.family: Style.font.family
-          font.pixelSize: Math.round(Style.font.display * 1.9)
-          font.bold: true
-          anchors.verticalCenter: parent.verticalCenter
-        }
-
-        Column {
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(2)
-          width: parent.width - heroTemp.width - Style.space(12)
-
-          Text {
-            textFormat: Text.PlainText
-            text: (root.target === "gpu" ? strings.t("hero.gpu") : strings.t("hero.cpu"))
-              + " · " + (root.unit === "fahrenheit" ? strings.t("label.fahrenheit") : strings.t("label.celsius"))
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.state && root.activeSensor !== "" ? root.activeSensor : strings.t("hero.noReading")
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            elide: Text.ElideRight
-            width: parent.width
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.state
-              ? (root.target === "gpu"
-                  ? strings.t("hero.cpu") + " " + root.tempWithUnit(root.cpuTempC, root.unit)
-                  : strings.t("hero.gpu") + " " + root.tempWithUnit(root.gpuTempC, root.unit))
-              : ""
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.bodySmall
-          }
-        }
-      }
-
-      // Target and unit switches
-      Row {
-        width: parent.width
-        spacing: Style.space(12)
-
-        ButtonGroup {
-          options: [
-            { "value": "cpu", "label": strings.t("label.cpu") },
-            { "value": "gpu", "label": strings.t("label.gpu") }
-          ]
-          value: root.target
+        PanelSeparator {
           foreground: root.ink
-          accent: root.accentInk
-          onChanged: function(v) {
-            root.sendCommand({ "cmd": "set_target", "value": v })
-          }
         }
 
-        ButtonGroup {
-          options: [
-            { "value": "celsius", "label": strings.t("label.celsius") },
-            { "value": "fahrenheit", "label": strings.t("label.fahrenheit") }
-          ]
-          value: root.unit
-          foreground: root.ink
-          accent: root.accentInk
-          onChanged: function(v) {
-            root.sendCommand({ "cmd": "set_unit", "value": v })
-          }
-        }
-      }
-
-      PanelSeparator {
-        foreground: root.ink
-      }
-
-      // Live system snapshot
-      Row {
-        width: parent.width
-        spacing: Style.space(6)
-
+        // Cooler status / error hints
         Column {
-          width: (parent.width - Style.space(18)) / 4
-          spacing: Style.space(2)
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("stats.cpuLoad")
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.cpu ? root.formatDecimal(root.cpu.load_pct, 0) + "%" : "--"
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-        }
-
-        Column {
-          width: (parent.width - Style.space(18)) / 4
-          spacing: Style.space(2)
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("stats.gpuLoad")
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.gpu && root.gpu.load_pct !== null && root.gpu.load_pct !== undefined
-              ? root.formatPercent(root.gpu.load_pct)
-              : "--"
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-        }
-
-        Column {
-          width: (parent.width - Style.space(18)) / 4
-          spacing: Style.space(2)
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("stats.memory")
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.memory ? root.formatDecimal(root.memory.used_pct, 0) + "%" : "--"
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-        }
-
-        Column {
-          width: (parent.width - Style.space(18)) / 4
-          spacing: Style.space(2)
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("stats.disk")
-            color: root.mutedInk
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-          Text {
-            textFormat: Text.PlainText
-            text: root.disks.length > 0 && root.disks[0].temp_c !== null && root.disks[0].temp_c !== undefined
-              ? root.formatTemp(root.disks[0].temp_c, root.unit) + "°" + (root.unit === "fahrenheit" ? "F" : "C")
-              : "--"
-            color: root.ink
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: true
-          }
-        }
-      }
-
-      PanelSeparator {
-        foreground: root.ink
-      }
-
-      // Cooler status / error hints
-      Column {
-        width: parent.width
-        spacing: Style.space(3)
-
-        Text {
-          textFormat: Text.PlainText
-          text: root.coolerConnected && root.cooler && root.cooler.path
-            ? strings.t("cooler.connected").arg(String(root.cooler.path))
-            : strings.t("cooler.noCooler")
-          color: root.coolerConnected ? root.ink : root.mutedInk
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
           width: parent.width
-          wrapMode: Text.WordWrap
+          spacing: Style.space(3)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.coolerConnected && root.cooler && root.cooler.path
+              ? strings.t("cooler.connected").arg(String(root.cooler.path))
+              : strings.t("cooler.noCooler")
+            color: root.coolerConnected ? root.ink : root.mutedInk
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            width: parent.width
+            wrapMode: Text.WordWrap
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: text !== ""
+            text: {
+              if (root.daemonMessage !== "") return root.daemonMessage
+              if (!root.state) return strings.t("status.helperDown")
+              if (root.cooler && root.cooler.error) return String(root.cooler.error)
+              if (!root.coolerConnected) return strings.t("cooler.hint")
+              return ""
+            }
+            color: root.mutedInk
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            wrapMode: Text.WordWrap
+          }
         }
 
+        // Short in-popup key guide; the full table lives in README.md.
         Text {
           textFormat: Text.PlainText
-          visible: text !== ""
-          text: {
-            if (root.daemonMessage !== "") return root.daemonMessage
-            if (!root.state) return strings.t("status.helperDown")
-            if (root.cooler && root.cooler.error) return String(root.cooler.error)
-            if (!root.coolerConnected) return strings.t("cooler.hint")
-            return ""
-          }
+          text: strings.t("keys.hint")
           color: root.mutedInk
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           width: parent.width
           wrapMode: Text.WordWrap
         }
-      }
 
-      Text {
-        textFormat: Text.PlainText
-        text: strings.t("footer").arg(String(root.state && root.state.version ? root.state.version : root.pluginVersion))
-        color: root.mutedInk
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
+        Text {
+          textFormat: Text.PlainText
+          text: strings.t("footer").arg(String(root.state && root.state.version ? root.state.version : root.pluginVersion))
+          color: root.mutedInk
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
       }
     }
   }

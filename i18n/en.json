@@ -21,5 +21,6 @@
   "cooler.connected": "iota A40 on %1",
   "cooler.noCooler": "No Ocypus cooler attached",
   "cooler.hint": "Plug in the iota A40. If it is already connected, check the hidraw udev rule.",
+  "keys.hint": "Keyboard: ← → or Tab move · Enter / Space apply · 1–4 pick CPU, GPU, °C, °F · Esc close",
   "footer": "Ocypus Digital %1 · Omarchy plugin"
 }

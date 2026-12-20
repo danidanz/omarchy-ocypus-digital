@@ -14,6 +14,9 @@ daemon.
 - **Popup**: large reading for the selected target (CPU or GPU), both
   temperatures, CPU/GPU and °C/°F switches, CPU load, GPU load, memory, disk
   temperature, cooler connection state and helper errors.
+- **Keyboard**: CPU, GPU, °C and °F are reachable without the mouse (direct
+  number keys or arrow/Tab focus plus Enter/Space), and the popup can be
+  opened by a hotkey via `omarchy-shell shell toggle danidanz.ocypus-digital`.
 - **Cooler**: sends the same 6-byte YCC frame the vendor app sends, once per
   second, to the A40's display interface (`1A2C:434D`, usage page `0xFF01`).
 - **Sensors**: CPU (`k10temp`/`zenpower`/`coretemp`), GPU (`amdgpu`,
@@ -50,6 +53,10 @@ omarchy bar put danidanz.ocypus-digital --section right
 ```
 
 The shell picks up third-party plugins automatically; no logout is needed.
+When updating files of a plugin that is already loaded, run
+`omarchy restart shell` if the bar still shows the previous version: the
+running shell can keep an already-compiled QML component cached until it
+restarts.
 
 ### udev rule for the cooler
 
@@ -76,6 +83,46 @@ cooler (or re-run the trigger) after installing the rule. If the widget says
   converted with `(9/5)C + 32` for Fahrenheit and floored, clamped to
   `0..999`, exactly like the vendor app.
 
+### Keyboard shortcuts
+
+The popup takes keyboard focus as soon as it opens, whether opened by click
+or by hotkey. The four buttons are one focus ring: focused controls show an
+outline, active controls stay filled.
+
+| Key | Action |
+| --- | --- |
+| `1` | Select **CPU** target (applies immediately) |
+| `2` | Select **GPU** target (applies immediately) |
+| `3` | Select **°C** unit (applies immediately) |
+| `4` | Select **°F** unit (applies immediately) |
+| `←` / `→` or `h` / `l` | Move focus between CPU, GPU, °C, °F |
+| `↑` / `↓` or `k` / `j` | Move focus along the same button row |
+| `Tab` / `Shift+Tab` | Move focus to next / previous button (wraps) |
+| `Enter` or `Space` | Apply the focused button |
+| `Esc` | Close the popup (clicking outside also closes) |
+
+A short reminder of these keys is printed at the bottom of the popup.
+
+#### Opening it from a key
+
+The widget implements Omarchy's bar-widget panel contract, so the shell IPC
+can summon, hide and toggle it:
+
+```bash
+omarchy-shell shell toggle danidanz.ocypus-digital
+omarchy-shell shell summon danidanz.ocypus-digital
+omarchy-shell shell hide danidanz.ocypus-digital
+```
+
+Bind that command to taste in `~/.config/hypr/bindings.conf`, for example:
+
+```ini
+bindd = SUPER ALT, O, Ocypus Digital, exec, omarchy-shell shell toggle danidanz.ocypus-digital
+```
+
+Then `Super+Alt+O` opens the popup with focus on the buttons; `1`–`4` pick
+directly, or arrows/Tab + Enter/Space, and `Esc` closes it.
+
 Settings live in the Omarchy bar settings UI (or `omarchy bar set`):
 
 | Key | Default | Meaning |
@@ -101,7 +148,7 @@ Unit and target are persisted by the helper in
 
 ```
 ┌──────────────────────── Omarchy shell (Quickshell) ────────────────────────┐
-│ BarWidget.qml  ──  BarIconButton ("󰔏 65°C")  +  PopupCard (readings/switches)│
+│ BarWidget.qml  ──  BarIconButton ("󰔏 65°C") + KeyboardPanel (readings/keys) │
 │      │  Process: spawns if missing          ▲ 1 Hz NDJSON state            │
 │      └──────────────────────────────┐       │                              │
 └─────────────────────────────────────┼───────┼──────────────────────────────┘
@@ -162,7 +209,7 @@ Repository layout:
 
 ```
 manifest.json              Omarchy plugin manifest (id danidanz.ocypus-digital)
-BarWidget.qml              bar button + PopupCard, thin socket client
+BarWidget.qml              bar button + KeyboardPanel, thin socket client
 i18n/en.json               translatable strings
 backend/                   Rust crate `ocypusd`
   src/main.rs              daemon loop, socket server, commands, signal handling

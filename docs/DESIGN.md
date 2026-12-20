@@ -4,8 +4,9 @@
 
 - Bring the Ocypus iota A40's round LCD temperature display and system
   readings into the Omarchy bar as a native plugin, in the same visual
-  language as the built-in widgets (`qs.Ui` kit, `PopupCard`, `ButtonGroup`,
-  theme tokens, translations).
+  language as the built-in widgets (`qs.Ui` kit, `KeyboardPanel`,
+  `PanelKeyCatcher`, `ButtonGroup`, theme tokens, translations), fully
+  operable from the keyboard.
 - Keep the proven behaviour of the vendor app and the Electron port: the same
   display target selection (CPU or GPU), the same °C/°F conversion, and the
   same 6-byte YCC display report at a 1 Hz cadence.
@@ -20,7 +21,7 @@ from the cooler (the protocol used is write-only), and multiple coolers.
 | Piece | Language | Role |
 | --- | --- | --- |
 | `manifest.json` | JSON | Omarchy plugin manifest, id `danidanz.ocypus-digital`, one `bar-widget` kind. |
-| `BarWidget.qml` | QML | Thin client: `BarIconButton` + `PopupCard`. Spawns the helper, keeps a socket open, renders state, forwards commands. |
+| `BarWidget.qml` | QML | Thin client: `BarIconButton` + `KeyboardPanel`/`PanelKeyCatcher`. Spawns the helper, keeps a socket open, renders state, forwards commands, implements the bar panel contract (`open`/`close`/`opened`) and the keyboard cursor. |
 | `backend/` (`ocypusd`) | Rust | Sensor sampler, A40 HID sender, config store, Unix-socket server. |
 | `scripts/install.sh` | bash | Release build + copy into `~/.config/omarchy/plugins/<id>`, validation, upgrade/uninstall handling. |
 | `scripts/udev/70-ocypus-iota-a40.rules` | udev | `uaccess` on the A40's hidraw nodes. |
@@ -181,10 +182,30 @@ Lifecycle:
   cannot be revived by toggling its properties, so on disconnect (or 5 s
   without a state message) the watchdog deactivates the Loader, re-activates
   it 150 ms later and reconnects. `SplitParser` splits NDJSON lines.
-- Clicks: left toggles the `PopupCard`; right sends `toggle_unit`; middle
-  sends `toggle_target`.
+- Clicks: left toggles the popup; right sends `toggle_unit`; middle sends
+  `toggle_target`.
 - Unit/target buttons send `set_unit`/`set_target`; the UI updates on the
   broadcast that follows.
+- Popup: a `KeyboardPanel` (layer-shell, takes keyboard focus while open,
+  closes on Esc or an outside click) containing a `PanelKeyCatcher` wrapper.
+  Unlike `PopupCard`, which is an xdg-popup and does not reliably receive
+  keyboard focus, `KeyboardPanel` is the kit's keyboard-driven card and morphs
+  between Omarchy's keyboard panels.
+- Keyboard model: one integer `cursorIndex` (0 CPU, 1 GPU, 2 °C, 3 °F)
+  drives the `cursorIndex` property of the two `ButtonGroup`s. `1`–`4` set
+  the cursor and apply that button immediately; Left/Right (`h`/`l`) and
+  Up/Down (`j`/`k`) step the cursor; Tab/Shift+Tab wrap; Enter/Space apply
+  the focused control; Esc closes. On open, the cursor lands on the current
+  target/unit pair. Hovering a button moves the same cursor so pointer and
+  keyboard never show two different focuses.
+- `open()`, `close()`, `toggle()`, `opened`, `popoutSwitchClosing` and
+  `closeForPopoutSwitch()` on the widget root satisfy `Bar.findPanelWidget`,
+  so `omarchy-shell shell summon|hide|toggle danidanz.ocypus-digital` works
+  and can be bound to a Hyprland key. The popup prints a short key hint from
+  `i18n/en.json` (`keys.hint`).
+- Gotcha: when updating the plugin files of an already-loaded widget, the
+  running shell can keep the old compiled component cached even though the
+  helper is respawned; `omarchy restart shell` loads the new QML.
 - The bar label, hero number, secondary temperature and disk temperature all
   use the same floor-and-clamp maths as `ocypusd`, so the widget shows exactly
   the integer the LCD receives.
@@ -219,7 +240,8 @@ are sanitised back to defaults on load.
 | `python3 tests/test_ipc.py` | Passes: first snapshot, ping, set_unit/target persistence, toggles, sensor override, error replies, 1 Hz stream, single instance, clean SIGTERM with socket removal. |
 | `ocypusd --once` on the development laptop (AMD iGPU, no cooler) | CPU `Tctl` 63.1 °C, GPU `edge` 63.0 °C, memory 42 %, NVMe 48.9 °C; `cooler.connected=false`. |
 | Live Omarchy shell on the development laptop | `omarchy plugin validate` passes; widget placed on the right bar section, shows the live temperature; popup opens with hero reading, CPU/GPU and °C/°F buttons, stats, footer. Buttons tested by mouse: °C to °F and CPU to GPU updated state, LCD value (147 °F / 149 °F) and `config.json`. Killing `ocypusd` with `kill -9` made the widget respawn it and resume readings within 4 s. Reinstall replaced the running helper with the new binary. Uninstall (against a copied test folder) removed the plugin folder and its bar layout entry, leaving `shell.json` otherwise unchanged. |
-| Real iota A40 on a second desktop (Ryzen + RTX 4060) | Helper discovered the display hidraw node (`usagePage=65281`) as an unprivileged user; daemon wrote frames at 1 Hz. 30.8 °C CPU → `07ffff000300`; switched to °F → 30.6 °C = 87 °F → `07ffff000807` (matches the vendor-validated vector). GPU target read 38.2 °C from `nvidia-smi` on the RTX 4060. The test binary ran from a temporary directory and was removed afterwards; nothing was installed on that machine. |
+| Real iota A40 on a second desktop (Ryzen + RTX 4060) | Helper discovered the display hidraw node (`usagePage=65281`) as an unprivileged user; daemon wrote frames at 1 Hz. 30.8 °C CPU → `07ffff000300`; switched to °F → 30.6 °C = 87 °F → `07ffff000807` (matches the vendor-validated vector). GPU target read 38.2 °C from `nvidia-smi` on the RTX 4060. The test binary ran from a temporary directory and was removed afterwards. The finished plugin was then installed on that machine, placed in the right bar section and verified live: daemon attached to the A40's hidraw node, 31–32 °C → `07ffff000301`/`07ffff000302`, 32.3 °C → 90 °F `07ffff000900`, GPU 38.2 °C → 100 °F `07ffff010000`; bar screenshots showed `31°C` and `100°F` mirroring the LCD. Settings reset to CPU / °C afterwards. |
+| Keyboard and hotkey on the live Omarchy shell (development laptop) | After reloading the shell with the updated QML, `omarchy-shell shell toggle danidanz.ocypus-digital` opened the popup (`omarchy-keyboard-panel` layer present) and a second toggle closed it. With the popup opened by hotkey: `1` switched target to CPU, `3` switched unit to °C, Left moved the focus outline to GPU, Enter applied GPU, Tab Tab + Space applied °F, and Esc closed the panel. Opened by mouse click the popup also took focus: `1` and `3` applied CPU and °C. Icons/theme tokens/visible focus ring and the key hint line checked in screenshots; config ended at CPU / °C. |
 
 Not exercised on real hardware: unplugging/replugging the cooler while the
 daemon runs, the `EACCES` hint path, and multiple GPUs.
