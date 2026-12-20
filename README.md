@@ -6,7 +6,7 @@ sibling of the Electron *Ocypus Digital 2.0.6* port: a thin QML widget backed
 by a small Rust helper, `ocypusd`, with no Electron, no Chromium and no root
 daemon.
 
-![Ocypus Digital popup on the Omarchy bar](docs/screenshot.png)
+![Ocypus Digital popup on the Omarchy bar](preview.png)
 
 - **Bar**: thermometer glyph plus the temperature currently being sent to the
   cooler (`65°C`). Dimmed when no cooler is attached, so the reading still

@@ -320,7 +320,8 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰔏"
-    labelText: root.showLabel && root.state ? root.barTemperature : ""
+    // Vertical bars are icon-only: the temperature is still in the tooltip.
+    labelText: root.showLabel && !root.vertical && root.state ? root.barTemperature : ""
     tooltipText: root.tooltipText
     dimmed: !root.coolerConnected
     onPressed: function(mouseButton) {
