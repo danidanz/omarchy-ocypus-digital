@@ -1,0 +1,19 @@
+name: Verify release helper
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Rebuild helper in digest-pinned Arch Linux container
+        run: ./scripts/verify-release.sh

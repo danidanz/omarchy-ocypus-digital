@@ -53,6 +53,11 @@ with the `bin/ocypusd` blob committed at `HEAD` (never the working-tree file),
 checks the committed `bin/ocypusd.sha256` blob, and exits non-zero on any
 mismatch. It prints the commit and both checksums on success.
 
+The `Verify release helper` GitHub Actions workflow runs the same script on
+every push and pull request (and can be started manually), so the rebuild
+result and matching checksums are recorded in a public workflow log tied to
+the exact commit.
+
 Quick checksum check without rebuilding:
 
 ```bash
